@@ -82,7 +82,27 @@ python inverse_dynamics_test.py
 2. 动力学分解测试
 3. 轨迹跟踪测试（并生成可视化图表）
 
-### 运行实时力矩补偿控制（新增）
+### 使用 CANable SLCAN 只读试算
+
+从项目根目录运行。用实际串口替换示例路径，确认总线速率，先关闭占用串口的其他程序。
+
+```bash
+python tools/dynamics_test/realtime_torque_compensation.py \
+  --can-adapter slcan --can-port /dev/cu.usbmodem1101 --demo preview
+```
+
+`preview` 请求一次六轴状态，按配置的方向换算关节角，计算重力矩后关闭串口。将 `--demo preview` 换成 `--demo gravity` 可连续试算，按 Ctrl+C 退出。默认只发状态查询，启动和退出都不会向电机发送使能、失能、清错、置零或 MIT 控制帧。
+
+**当前读数未扣除竖直卡位软件零点。** J2、J3 的 MIT 速度换算采用实机读回的 ±10 rad/s 量程。请先核对标定、量程和断联保护，勿将试算值直接用于实机出力。
+
+- `dynamics_test.yaml` 的 `can.adapter` 可选 `witmotion`（默认）或 `slcan`。通过命令行切换适配器时同时指定 `--can-port`。省略 `can.serial_baudrate` 时维特使用 921600，SLCAN 使用 115200。可用 `--serial-baudrate` 和 `--can-bitrate` 分别覆盖串口和 CAN 速率。
+- 电机按 URDF 关节顺序配置。反馈 ID 可共用，程序按反馈 ID 和数据中的电机 ID 区分六轴。缺少某轴、反馈故障或使能状态不符时停止。配置错误时直接退出，不再回退到内置的三轴配置。
+- SLCAN 仅允许命令行 `--slcan-output-ids` 明确列出的电机参与出力，参数为以空格分隔的 CAN ID。省略参数时所有轴都只读。`preview` 拒绝出力参数。随附配置的 J6 标有 `slcan_feedback_only: true`，始终只查询状态。
+- 出力模式逐轮等待反馈。停止或异常时仅对本次请求过使能的电机尝试失能。主机等待反馈的时限为 100 ms，程序不会修改驱动器的 CAN Timeout。串口中断时无法保证失能指令送达。
+
+离线测试使用虚拟串口。在项目根目录运行 `python -m unittest discover -s tools/dynamics_test/tests -v`。
+
+### 使用维特 USB-CAN 运行实时力矩补偿
 
 ```bash
 cd tools/dynamics_test
@@ -90,7 +110,7 @@ python realtime_torque_compensation.py
 ```
 
 **前置要求**：
-- 硬件连接：确保 USB-CAN 适配器已连接（默认COM9）
+- 硬件连接：确保 USB-CAN 适配器已连接（随附配置为 COM8）
 - 电机配置：
   - 关节1：DM-J4310-2EC 电机，CAN ID = 1
   - 关节2：DM4340 电机，CAN ID = 2
@@ -341,7 +361,7 @@ finally:
 ⚠️ **重要安全注意事项**：
 
 1. **首次运行**：确保机械臂处于安全位置，周围无障碍物
-2. **紧急停止**：可随时按 Ctrl+C 停止程序
+2. **停止程序**：Ctrl+C 仅请求软件停止，请另行确认现场急停措施
 3. **力矩限制**：电机有力矩限制（Joint1: 9Nm, Joint2: 28Nm）
 4. **监控温度**：长时间运行注意监控电机温度
 5. **CAN连接**：确保CAN通信稳定，避免通信丢失

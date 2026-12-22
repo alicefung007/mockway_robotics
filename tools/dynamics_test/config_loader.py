@@ -20,6 +20,9 @@ from dataclasses import dataclass
 # Add motor driver to path
 sys.path.append(str(Path(__file__).parent.parent / "motor_gui"))
 from dm_motor_driver import MotorType
+from slcan_adapter import BITRATES
+
+SERIAL_DEFAULTS = {"witmotion": 921600, "slcan": 115200}
 
 
 # Motor type string to enum mapping
@@ -37,6 +40,7 @@ class MotorConfig:
     master_id: int
     description: str = ""
     direction: int = 1  # 电机旋转方向: 1=正向(与关节同向), -1=反向(与关节反向)
+    slcan_feedback_only: bool = False
 
 
 @dataclass
@@ -52,6 +56,7 @@ class DynamicsTestConfig:
     kd: float
     log_interval: float
     verbose: bool
+    can_adapter: str = "witmotion"
 
 
 def motor_type_from_string(type_str: str) -> MotorType:
@@ -143,6 +148,25 @@ def validate_config(config: DynamicsTestConfig) -> List[str]:
     if len(motor_ids) != len(set(motor_ids)):
         errors.append("电机ID必须唯一")
 
+    if config.can_adapter not in SERIAL_DEFAULTS:
+        errors.append(f"不支持的 CAN 适配器: {config.can_adapter}")
+    if not isinstance(config.can_port, str) or not config.can_port.strip():
+        errors.append("请指定 CAN 串口")
+    if type(config.can_serial_baudrate) is not int or config.can_serial_baudrate <= 0:
+        errors.append("串口波特率必须是正整数")
+    if config.can_adapter == "slcan":
+        if config.can_baudrate not in BITRATES:
+            errors.append(f"SLCAN 不支持 CAN 速率 {config.can_baudrate}")
+        for m in config.motors:
+            if type(m.motor_id) is not int or not 1 <= m.motor_id <= 15:
+                errors.append("SLCAN 电机 ID 必须是 1–15 的整数")
+            if type(m.master_id) is not int or not 0 <= m.master_id < 0x7FF or m.master_id in motor_ids:
+                errors.append("反馈 ID 必须在 0–2046 之间且不能与电机 ID 冲突")
+            if type(m.direction) is not int or m.direction not in (-1, 1):
+                errors.append(f"电机 {m.motor_id} 的方向必须是 1 或 -1")
+            if type(m.slcan_feedback_only) is not bool:
+                errors.append("slcan_feedback_only 必须是布尔值")
+
     # 验证控制频率
     if config.control_rate <= 0:
         errors.append(f"控制频率必须大于0 (当前: {config.control_rate})")
@@ -169,121 +193,58 @@ def validate_config(config: DynamicsTestConfig) -> List[str]:
     return errors
 
 
-def load_config(config_path: Optional[str] = None) -> DynamicsTestConfig:
-    """
-    加载配置文件
+def load_config(config_path: Optional[str] = None, *, can_adapter=None, can_port=None,
+                serial_baudrate=None, can_bitrate=None) -> DynamicsTestConfig:
+    """加载配置并应用命令行覆盖。配置错误时禁止回退到其他适配器或电机列表。"""
+    path = Path(config_path) if config_path is not None else Path(__file__).with_name("dynamics_test.yaml")
+    with path.open(encoding="utf-8") as f:
+        data = yaml.safe_load(f)
+    if not isinstance(data, dict):
+        raise ValueError("配置文件必须是 YAML 映射")
 
-    Args:
-        config_path: 配置文件路径（如果为None，使用默认路径）
+    can = data.get("can", {})
+    configured = can.get("adapter", "witmotion")
+    adapter = configured if can_adapter is None else can_adapter
+    if adapter not in SERIAL_DEFAULTS:
+        raise ValueError(f"不支持的 CAN 适配器: {adapter}")
+    # 切换设备时不能沿用旧适配器的串口速率或默认端口。
+    serial_config = can if adapter == configured else {}
+    if serial_baudrate is None:
+        serial_baudrate = serial_config.get("serial_baudrate", SERIAL_DEFAULTS[adapter])
+    if can_port is None:
+        can_port = serial_config.get("port", "COM9" if configured == adapter == "witmotion" else "")
 
-    Returns:
-        DynamicsTestConfig: 配置对象
-
-    Raises:
-        FileNotFoundError: 如果指定的配置文件不存在
-        yaml.YAMLError: 如果YAML格式错误
-        ValueError: 如果配置验证失败
-    """
-    # 如果没有指定路径，使用默认路径
-    if config_path is None:
-        config_path = Path(__file__).parent / "dynamics_test.yaml"
-    else:
-        config_path = Path(config_path)
-
-    # 检查文件是否存在
-    if not config_path.exists():
-        print(f"警告: 配置文件不存在: {config_path}")
-        print("使用默认配置")
-        return get_default_config()
-
-    # 读取并解析YAML
-    try:
-        with open(config_path, 'r', encoding='utf-8') as f:
-            yaml_data = yaml.safe_load(f)
-    except yaml.YAMLError as e:
-        print(f"错误: YAML格式错误")
-        print(f"  文件: {config_path}")
-        print(f"  错误: {e}")
-        print("\n使用默认配置")
-        return get_default_config()
-    except Exception as e:
-        print(f"错误: 无法读取配置文件: {e}")
-        print("使用默认配置")
-        return get_default_config()
-
-    # 解析配置
-    try:
-        # CAN配置
-        can_config = yaml_data.get('can', {})
-        can_port = can_config.get('port', 'COM9')
-        can_serial_baudrate = can_config.get('serial_baudrate', 921600)
-        can_baudrate = can_config.get('can_baudrate', 1000000)
-
-        # 电机配置
-        motors_data = yaml_data.get('motors', [])
-        motors = []
-        for motor_data in motors_data:
-            motor = MotorConfig(
-                motor_id=motor_data.get('id'),
-                motor_type=motor_type_from_string(motor_data.get('type')),
-                master_id=motor_data.get('master_id', 0),
-                description=motor_data.get('description', ''),
-                direction=motor_data.get('direction', 1)  # 默认为1(正向)
-            )
-            motors.append(motor)
-
-        # 控制配置
-        control_config = yaml_data.get('control', {})
-        control_rate = control_config.get('rate', 200)
-        compensation_mode = control_config.get('compensation_mode', 'gravity')
-
-        # MIT参数
-        mit_params = control_config.get('mit_params', {})
-        kp = mit_params.get('kp', 0.0)
-        kd = mit_params.get('kd', 1.0)
-
-        # 日志配置
-        logging_config = yaml_data.get('logging', {})
-        log_interval = logging_config.get('print_status_interval', 0.5)
-        verbose = logging_config.get('verbose', False)
-
-        # 创建配置对象
-        config = DynamicsTestConfig(
-            can_port=can_port,
-            can_serial_baudrate=can_serial_baudrate,
-            can_baudrate=can_baudrate,
-            motors=motors,
-            control_rate=control_rate,
-            compensation_mode=compensation_mode,
-            kp=kp,
-            kd=kd,
-            log_interval=log_interval,
-            verbose=verbose
+    motors = [
+        MotorConfig(
+            motor_id=m["id"],
+            motor_type=motor_type_from_string(m["type"]),
+            master_id=m.get("master_id", 0),
+            description=m.get("description", ""),
+            direction=m.get("direction", 1),
+            slcan_feedback_only=m.get("slcan_feedback_only", False),
         )
-
-        # 验证配置
-        errors = validate_config(config)
-        if errors:
-            print(f"错误: 配置验证失败:")
-            for error in errors:
-                print(f"  - {error}")
-            print("\n使用默认配置")
-            return get_default_config()
-
-        return config
-
-    except ValueError as e:
-        print(f"错误: 配置解析失败: {e}")
-        print("使用默认配置")
-        return get_default_config()
-    except KeyError as e:
-        print(f"错误: 缺少必需的配置字段: {e}")
-        print("使用默认配置")
-        return get_default_config()
-    except Exception as e:
-        print(f"错误: 加载配置时发生未知错误: {e}")
-        print("使用默认配置")
-        return get_default_config()
+        for m in data.get("motors", [])
+    ]
+    control = data.get("control", {})
+    mit = control.get("mit_params", {})
+    logging = data.get("logging", {})
+    config = DynamicsTestConfig(
+        can_adapter=adapter,
+        can_port=can_port,
+        can_serial_baudrate=serial_baudrate,
+        can_baudrate=can.get("can_baudrate", 1000000) if can_bitrate is None else can_bitrate,
+        motors=motors,
+        control_rate=control.get("rate", 200),
+        compensation_mode=control.get("compensation_mode", "gravity"),
+        kp=mit.get("kp", 0.0),
+        kd=mit.get("kd", 1.0),
+        log_interval=logging.get("print_status_interval", 0.5),
+        verbose=logging.get("verbose", False),
+    )
+    errors = validate_config(config)
+    if errors:
+        raise ValueError("，".join(errors))
+    return config
 
 
 def print_config_summary(config: DynamicsTestConfig):
@@ -296,6 +257,7 @@ def print_config_summary(config: DynamicsTestConfig):
     print("\n" + "="*60)
     print("配置摘要")
     print("="*60)
+    print(f"CAN适配器: {config.can_adapter}")
     print(f"CAN端口: {config.can_port}")
     print(f"CAN串口波特率: {config.can_serial_baudrate}")
     print(f"CAN总线波特率: {config.can_baudrate}")

@@ -18,16 +18,20 @@ import sys
 import time
 import numpy as np
 import pinocchio as pin
+from contextlib import contextmanager
 from pathlib import Path
 import threading
 import argparse
 
 # Add motor driver to path
 sys.path.append(str(Path(__file__).parent.parent / "motor_gui"))
-from dm_motor_driver import WitMotionUSBCAN, DMMotor, MotorType, MotorState
+from dm_motor_driver import WitMotionUSBCAN, DMMotor
+from slcan_adapter import SlcanAdapter
+from slcan_motors import SlcanMotorGroup
 
 # Import configuration loader
-from config_loader import load_config, DynamicsTestConfig, get_default_config, print_config_summary
+from config_loader import (SERIAL_DEFAULTS, DynamicsTestConfig, get_default_config,
+                           load_config, print_config_summary, validate_config)
 
 # Default configuration file path
 DEFAULT_CONFIG_PATH = Path(__file__).parent / "dynamics_test.yaml"
@@ -104,18 +108,30 @@ class RealtimeTorqueController:
     Integrates Pinocchio dynamics with DM motor control
     """
 
-    def __init__(self, config: DynamicsTestConfig = None):
+    def __init__(self, config: DynamicsTestConfig = None, *, slcan_output_ids=()):
         """
         Initialize the real-time controller
 
         Args:
             config: Configuration object (if None, use default config)
+            slcan_output_ids: Motor IDs permitted to receive commands in this run.
         """
         # Load configuration
         if config is None:
             config = get_default_config()
 
+        errors = validate_config(config)
+        if errors:
+            raise ValueError("，".join(errors))
         self.config = config
+        self.is_slcan = config.can_adapter == "slcan"
+        self.output_ids = frozenset(slcan_output_ids)
+        allowed = {m.motor_id for m in config.motors if not m.slcan_feedback_only}
+        if self.output_ids and (not self.is_slcan or not self.output_ids <= allowed):
+            raise ValueError("SLCAN 出力列表包含未知或只读电机，或未选择 SLCAN")
+        self.preview = self.is_slcan and not self.output_ids
+        self._output_mask = np.array([m.motor_id in self.output_ids for m in config.motors])
+        self._slcan = None
 
         # Find URDF file
         workspace_dir = Path(__file__).parent.parent.parent
@@ -128,8 +144,11 @@ class RealtimeTorqueController:
         self.dynamics = MockwayDynamics(str(urdf_path))
 
         # Initialize CAN adapter
-        print(f"\n初始化CAN适配器: {config.can_port}, 波特率: {config.can_baudrate}")
-        self.can_adapter = WitMotionUSBCAN(
+        if self.is_slcan and len(config.motors) != self.dynamics.nq:
+            raise ValueError("SLCAN 电机列表必须按 URDF 关节顺序包含全部关节")
+        print(f"\n初始化 {config.can_adapter}: {config.can_port}, CAN 速率: {config.can_baudrate}")
+        adapter = SlcanAdapter if self.is_slcan else WitMotionUSBCAN
+        self.can_adapter = adapter(
             port=config.can_port,
             baudrate=config.can_serial_baudrate,  # Serial baudrate for USB-CAN adapter
             can_baudrate=config.can_baudrate
@@ -138,6 +157,7 @@ class RealtimeTorqueController:
         # Motor instances (will be initialized in setup)
         self.motors = []  # List[DMMotor] - dynamic list of motors
         self.num_motors = len(config.motors)
+        self._motor_index = {m.motor_id: i for i, m in enumerate(config.motors)}
 
         # Motor directions (1=forward, -1=reverse)
         self.motor_directions = np.array([m.direction for m in config.motors])
@@ -145,6 +165,8 @@ class RealtimeTorqueController:
         # Control parameters
         self.control_rate = config.control_rate  # Hz
         self.dt = 1.0 / self.control_rate
+        if self.output_ids and self.dt >= SlcanMotorGroup.FEEDBACK_TIMEOUT:
+            raise ValueError("出力周期必须短于 SLCAN 反馈时限")
 
         # Control mode
         self.compensation_mode = config.compensation_mode  # "gravity", "full_dynamics", "none"
@@ -159,8 +181,8 @@ class RealtimeTorqueController:
 
         # Control thread
         self._control_thread = None
-        self._running = False
         self._stop_event = threading.Event()
+        self._control_error = None
 
         # Current state (dynamic size based on number of motors)
         self._current_q = np.zeros(self.num_motors)
@@ -225,12 +247,8 @@ class RealtimeTorqueController:
         print("设置实时力矩控制系统")
         print("="*60)
 
-        # Open CAN adapter
-        if not self.can_adapter.open():
-            raise RuntimeError("无法打开CAN适配器")
-
-        time.sleep(0.5)
-
+        if self.motors:
+            raise RuntimeError("控制器已初始化")
         # Initialize motors dynamically from configuration
         print("\n初始化电机...")
 
@@ -249,11 +267,22 @@ class RealtimeTorqueController:
         self.can_adapter.set_rx_callback(self._unified_can_callback)
         print("\n已设置统一CAN接收回调")
 
-        time.sleep(0.2)
+        if self.is_slcan:
+            self._slcan = SlcanMotorGroup(self.can_adapter, self.motors, self.output_ids)
+            if self.preview:
+                print("SLCAN 只读试算，不使能或发送力矩。角度未扣除软件零点。")
+            else:
+                print(f"SLCAN 出力电机 ID: {sorted(self.output_ids)}，角度未扣除软件零点")
+        if not self.can_adapter.open():
+            raise RuntimeError("无法打开CAN适配器")
+        if not self.is_slcan:
+            time.sleep(0.7)
         print(f"\n电机初始化完成，共 {len(self.motors)} 个电机")
 
     def enable_motors(self):
-        """Enable all motors"""
+        """Enable explicitly selected motors on SLCAN, or all on WitMotion."""
+        if self.is_slcan:
+            return self._slcan.enable()
         print("\n使能电机...")
         for motor in self.motors:
             motor.enable()
@@ -284,6 +313,10 @@ class RealtimeTorqueController:
 
     def disable_motors(self):
         """Disable all motors"""
+        if self.is_slcan:
+            if self._slcan is not None:
+                self._slcan.disable()
+            return
         print("\n失能电机...")
         for motor in self.motors:
             if motor:
@@ -303,9 +336,7 @@ class RealtimeTorqueController:
         v = np.zeros(self.num_motors)
 
         # First collect all motor states to avoid potential reference issues
-        states = []
-        for motor in self.motors:
-            states.append(motor.get_state())
+        states = self._slcan.states() if self.is_slcan else [m.get_state() for m in self.motors]
 
         # Then process them with motor direction conversion
         for i, state in enumerate(states):
@@ -359,83 +390,91 @@ class RealtimeTorqueController:
         Args:
             tau: Joint torques (num_motors,) in Nm (in joint coordinates)
         """
-        # First collect all motor states to avoid potential reference issues
-        states = []
-        for motor in self.motors:
-            states.append(motor.get_state())
+        if np.shape(tau) != (self.num_motors,) or not np.isfinite(tau).all():
+            raise ValueError("力矩向量长度不符或含非有限值")
 
-        # Extract raw motor positions
-        q_motor = np.zeros(self.num_motors)
-        for i, state in enumerate(states):
-            q_motor[i] = state.position  # Raw motor position (not converted)
-
-        # Send MIT control commands to all motors
-        # Using kp=0, kd>0 for damping, and t_ff for torque command
-        for i, motor in enumerate(self.motors):
-            # Convert joint torque to motor torque using direction
-            motor_torque = tau[i] * self.motor_directions[i]
-
-            motor.control_mit(
-                p_des=q_motor[i],  # Current motor position (raw)
-                v_des=0.0,         # Zero desired velocity
+        def send(motor):
+            i = self._motor_index[motor.motor_id]
+            return motor.control_mit(
+                p_des=motor.get_state().position,
+                v_des=0.0,
                 kp=self.kp,
                 kd=self.kd,
-                t_ff=motor_torque  # Motor torque
+                t_ff=tau[i] * self.motor_directions[i]
             )
+
+        if self.is_slcan:
+            return self._slcan.command(send)
+        for motor in self.motors:
+            send(motor)
 
     def _control_loop(self):
         """Main control loop running at specified rate"""
         print(f"\n控制循环启动 (频率: {self.control_rate} Hz)")
 
-        loop_count = 0
-        last_print_time = time.time()
-
+        next_log = 0.0
         while not self._stop_event.is_set():
-            start_time = time.time()
+            start_time = time.monotonic()
+            # Get current state
+            q, v = self.get_current_state()
 
-            try:
-                # Get current state
-                q, v = self.get_current_state()
+            # Compute compensation torque
+            tau = self.compute_compensation_torque(q, v, self.compensation_mode)
 
-                # Compute compensation torque
-                tau = self.compute_compensation_torque(q, v, self.compensation_mode)
-
-                # Send torque command
+            if self.output_ids:
+                tau = np.where(self._output_mask, tau, 0.0)
+            # Send torque command
+            if not self.preview and not self._stop_event.is_set():
                 self.send_torque_command(tau)
 
-                # Update internal state
-                with self._state_lock:
-                    self._current_q = q
-                    self._previous_v = self._current_v.copy()  # Save previous velocity
-                    self._current_v = v
-                    self._current_tau_cmd = tau
+            # Update internal state
+            with self._state_lock:
+                self._current_q = q
+                self._previous_v = self._current_v.copy()  # Save previous velocity
+                self._current_v = v
+                self._current_tau_cmd = tau.copy()
 
-                # Print status periodically
-                loop_count += 1
-                if time.time() - last_print_time >= self.log_interval:
-                    q_str = ', '.join([f"{qi:6.3f}" for qi in q])
-                    v_str = ', '.join([f"{vi:6.3f}" for vi in v])
-                    a_str = ', '.join([f"{ai:6.3f}" for ai in self._filtered_a])
-                    tau_str = ', '.join([f"{ti:6.3f}" for ti in tau])
-                    print(f"\r位置: [{q_str}] rad  "
-                          f"速度: [{v_str}] rad/s  "
-                        #   f"加速度: [{a_str}] rad/s²  "
-                          f"力矩: [{tau_str}] Nm", end='')
-                    last_print_time = time.time()
-
-            except Exception as e:
-                print(f"\n控制循环错误: {e}")
-                break
+            # Print status periodically
+            if time.monotonic() >= next_log:
+                q_str = ', '.join([f"{qi:6.3f}" for qi in q])
+                v_str = ', '.join([f"{vi:6.3f}" for vi in v])
+                tau_str = ', '.join([f"{ti:6.3f}" for ti in tau])
+                label = "只读试算" if self.preview else "力矩"
+                print(f"\r位置: [{q_str}] rad  "
+                      f"速度: [{v_str}] rad/s  "
+                      f"{label}: [{tau_str}] Nm", end='', flush=True)
+                next_log = time.monotonic() + self.log_interval
 
             # Maintain control rate
-            elapsed = time.time() - start_time
+            elapsed = time.monotonic() - start_time
             sleep_time = self.dt - elapsed
             if sleep_time > 0:
-                time.sleep(sleep_time)
+                self._stop_event.wait(sleep_time)
             elif sleep_time < -self.dt:
                 print(f"\n警告: 控制循环超时 ({elapsed*1000:.1f} ms)")
 
         print("\n控制循环已停止")
+
+    def _run_control(self):
+        try:
+            self._control_loop()
+        except Exception as exc:
+            self._control_error = exc
+            print(f"\n控制循环错误: {exc}")
+        finally:
+            try:
+                if self.is_slcan:
+                    self.disable_motors()
+            except Exception as exc:
+                self._control_error = exc
+                print(exc)
+            finally:
+                self._stop_event.set()
+
+    def wait_control(self, timeout=None):
+        self._stop_event.wait(timeout)
+        if self._control_error is not None:
+            raise self._control_error
 
     def start_control(self, mode="gravity"):
         """
@@ -444,30 +483,32 @@ class RealtimeTorqueController:
         Args:
             mode: Compensation mode ("gravity", "full_dynamics", "none")
         """
-        if self._running:
+        if self._control_error is not None:
+            raise self._control_error
+        if self._control_thread and self._control_thread.is_alive():
             print("控制循环已在运行")
             return
+        if mode not in ("gravity", "full_dynamics", "none"):
+            raise ValueError(f"未知补偿模式: {mode}")
 
         self.compensation_mode = mode
-        print(f"\n启动力矩补偿控制 (模式: {mode})")
-
-        self._running = True
+        print(f"\n启动{'只读试算' if self.preview else '力矩补偿控制'} (模式: {mode})")
         self._stop_event.clear()
-        self._control_thread = threading.Thread(target=self._control_loop, daemon=True)
-        self._control_thread.start()
+        self._control_thread = threading.Thread(target=self._run_control, daemon=True)
+        if self.output_ids and not self._slcan.active:
+            self.enable_motors()
+        try:
+            self._control_thread.start()
+        except BaseException:
+            if self.is_slcan:
+                self.disable_motors()
+            raise
 
     def stop_control(self):
         """Stop the control loop"""
-        if not self._running:
-            return
-
-        print("\n\n停止控制循环...")
         self._stop_event.set()
-
-        if self._control_thread:
-            self._control_thread.join(timeout=2.0)
-
-        self._running = False
+        if self._control_thread and self._control_thread.is_alive():
+            self._control_thread.join(timeout=None if self.is_slcan else 2.0)
 
     def get_state_snapshot(self):
         """Get current state snapshot (thread-safe)"""
@@ -485,23 +526,22 @@ class RealtimeTorqueController:
         print("关闭控制器")
         print("="*60)
 
-        # Stop control loop
-        self.stop_control()
-
-        # Disable motors
-        self.disable_motors()
-
-        # Close CAN adapter
-        time.sleep(0.2)
-        self.can_adapter.close()
+        try:
+            self.stop_control()
+            self.disable_motors()
+        finally:
+            if not self.is_slcan:
+                time.sleep(0.2)
+            self.can_adapter.close()
 
         print("控制器已关闭")
 
 
-def parse_arguments():
+def parse_arguments(argv=None):
     """解析命令行参数"""
     parser = argparse.ArgumentParser(
         description="Mockway Robot - Real-time Torque Compensation Control",
+        allow_abbrev=False,
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 示例用法:
@@ -517,6 +557,9 @@ def parse_arguments():
   # 覆盖补偿模式
   python realtime_torque_compensation.py --mode full_dynamics
 
+  # SLCAN 六轴只读试算（示例串口）
+  python realtime_torque_compensation.py --can-adapter slcan --can-port /dev/cu.usbmodem101 --demo preview
+
   # 直接运行演示（跳过菜单）
   python realtime_torque_compensation.py --demo gravity
         """
@@ -529,6 +572,12 @@ def parse_arguments():
         help=f'配置文件路径 (默认: {DEFAULT_CONFIG_PATH})'
     )
 
+    parser.add_argument('--can-adapter', choices=SERIAL_DEFAULTS,
+                        help='适配器类型，SLCAN 默认只读')
+    parser.add_argument('--serial-baudrate', type=int, help='串口波特率')
+    parser.add_argument('--can-bitrate', type=int, help='经典 CAN 总线速率，单位 bit/s')
+    parser.add_argument('--slcan-output-ids', nargs='+', type=int, default=(), metavar='ID',
+                        help='允许使能并发送力矩的电机 ID。省略时 SLCAN 只查询状态')
     parser.add_argument(
         '--can-port',
         type=str,
@@ -554,7 +603,7 @@ def parse_arguments():
     parser.add_argument(
         '--demo',
         type=str,
-        choices=['gravity', 'full_dynamics', 'comparison', 'interactive'],
+        choices=['preview', 'gravity', 'full_dynamics', 'comparison', 'interactive'],
         default=None,
         help='直接运行指定演示'
     )
@@ -565,92 +614,46 @@ def parse_arguments():
         help='详细输出模式'
     )
 
-    return parser.parse_args()
+    return parser.parse_args(argv)
 
 
-def demo_gravity_compensation(config=None):
+@contextmanager
+def _demo_controller(config, slcan_output_ids):
+    controller = RealtimeTorqueController(config, slcan_output_ids=slcan_output_ids)
+    try:
+        controller.setup()
+        # SLCAN only enables at the start of a control loop, never in a menu.
+        if not controller.is_slcan:
+            controller.enable_motors()
+        try:
+            yield controller
+        except KeyboardInterrupt:
+            print("\n用户中断")
+    finally:
+        controller.shutdown()
+    # Report a failed disable even if Ctrl+C interrupted the main thread.
+    controller.wait_control(0)
+
+
+def demo_gravity_compensation(config=None, *, slcan_output_ids=()):
     """Demonstrate gravity compensation"""
-    if config is None:
-        config = get_default_config()
-
-    print("\n" + "="*60)
-    print("演示: 重力补偿模式")
-    print("="*60)
-    print("机器人将保持当前位置，仅补偿重力")
-    print("您可以手动移动机械臂，感受重力补偿效果")
-    print("="*60)
-
-    controller = RealtimeTorqueController(config)
-
-    try:
-        # Setup
-        controller.setup()
-        controller.enable_motors()
-
-        # Start gravity compensation
+    with _demo_controller(config, slcan_output_ids) as controller:
         controller.start_control(mode="gravity")
-
-        # Run for a period
         print("\n按 Ctrl+C 停止...")
-        try:
-            while True:
-                time.sleep(0.1)
-        except KeyboardInterrupt:
-            print("\n\n用户中断")
-
-    finally:
-        controller.shutdown()
+        controller.wait_control()
 
 
-def demo_full_dynamics_compensation(config=None):
+def demo_full_dynamics_compensation(config=None, *, slcan_output_ids=()):
     """Demonstrate full dynamics compensation"""
-    if config is None:
-        config = get_default_config()
-
-    print("\n" + "="*60)
-    print("演示: 完整动力学补偿模式")
-    print("="*60)
-    print("补偿重力、科里奥利力和离心力")
-    print("="*60)
-
-    controller = RealtimeTorqueController(config)
-
-    try:
-        # Setup
-        controller.setup()
-        controller.enable_motors()
-
-        # Start full dynamics compensation
+    with _demo_controller(config, slcan_output_ids) as controller:
         controller.start_control(mode="full_dynamics")
-
-        # Run for a period
         print("\n按 Ctrl+C 停止...")
-        try:
-            while True:
-                time.sleep(0.1)
-        except KeyboardInterrupt:
-            print("\n\n用户中断")
-
-    finally:
-        controller.shutdown()
+        controller.wait_control()
 
 
-def demo_comparison(config=None):
+def demo_comparison(config=None, *, slcan_output_ids=()):
     """Compare different compensation modes"""
-    if config is None:
-        config = get_default_config()
-
-    print("\n" + "="*60)
-    print("演示: 补偿模式对比")
-    print("="*60)
-
-    controller = RealtimeTorqueController(config)
-
-    try:
-        # Setup
-        controller.setup()
-        controller.enable_motors()
-
+    with _demo_controller(config, slcan_output_ids) as controller:
         modes = ["none", "gravity", "full_dynamics"]
         duration = 10.0  # seconds per mode
 
@@ -662,9 +665,10 @@ def demo_comparison(config=None):
 
             controller.start_control(mode=mode)
 
-            time.sleep(duration)
+            controller.wait_control(duration)
 
             controller.stop_control()
+            controller.wait_control()
 
             # Get final state
             state = controller.get_state_snapshot()
@@ -676,31 +680,15 @@ def demo_comparison(config=None):
 
             time.sleep(1.0)
 
-    except KeyboardInterrupt:
-        print("\n\n用户中断")
-    finally:
-        controller.shutdown()
 
-
-def interactive_mode(config=None):
+def interactive_mode(config=None, *, slcan_output_ids=()):
     """Interactive control mode"""
-    if config is None:
-        config = get_default_config()
-
-    print("\n" + "="*60)
-    print("Mockway机器人 - 实时力矩补偿控制")
-    print("="*60)
-
-    controller = RealtimeTorqueController(config)
-
-    try:
-        # Setup
-        controller.setup()
-        controller.enable_motors()
-
+    with _demo_controller(config, slcan_output_ids) as controller:
         while True:
             print("\n" + "="*60)
             print("请选择操作:")
+            if controller.preview:
+                print("SLCAN 只读试算，不发送力矩")
             print("1. 启动重力补偿")
             print("2. 启动完整动力学补偿")
             print("3. 停止补偿")
@@ -710,21 +698,23 @@ def interactive_mode(config=None):
             print("="*60)
 
             choice = input("\n请输入选择 (0-5): ").strip()
+            controller.wait_control(0)
 
             if choice == '1':
                 controller.start_control(mode="gravity")
-                print("\n重力补偿已启动")
+                print("\n重力补偿试算已启动" if controller.preview else "\n重力补偿已启动")
                 print("按任意键返回菜单...")
                 input()
 
             elif choice == '2':
                 controller.start_control(mode="full_dynamics")
-                print("\n完整动力学补偿已启动")
+                print("\n完整动力学试算已启动" if controller.preview else "\n完整动力学补偿已启动")
                 print("按任意键返回菜单...")
                 input()
 
             elif choice == '3':
                 controller.stop_control()
+                controller.wait_control()
                 print("\n补偿已停止")
 
             elif choice == '4':
@@ -767,101 +757,71 @@ def interactive_mode(config=None):
             else:
                 print("无效选择")
 
-    except KeyboardInterrupt:
-        print("\n\n用户中断")
+
+def preview_gravity(config):
+    """One read-only SLCAN sample, including shutdown without control frames."""
+    if config.can_adapter != "slcan":
+        raise ValueError("preview 仅支持 SLCAN")
+    controller = RealtimeTorqueController(config)
+    try:
+        controller.setup()
+        q, v = controller.get_current_state()
+        tau = controller.compute_compensation_torque(q, v, mode="gravity")
+        print("未扣除软件零点的关节角度 (°):", np.round(np.rad2deg(q), 3))
+        print("关节重力矩试算 (N·m):", np.round(tau, 4))
     finally:
         controller.shutdown()
 
 
-def main():
-    """Main function"""
-    # Parse command line arguments
-    args = parse_arguments()
-
-    # Load configuration (priority: command line > config file > default)
+def main(argv=None):
+    args = parse_arguments(argv)
     try:
-        if args.config:
-            print(f"加载配置文件: {args.config}")
-            config = load_config(args.config)
-        else:
-            config_path = DEFAULT_CONFIG_PATH
-            if config_path.exists():
-                print(f"使用默认配置文件: {config_path}")
-                config = load_config(str(config_path))
-            else:
-                print(f"配置文件不存在，使用内置默认配置")
-                config = get_default_config()
-
-        # Command line arguments override config file
-        if args.can_port:
-            config.can_port = args.can_port
-            print(f"CAN端口被命令行参数覆盖: {args.can_port}")
-
+        config = load_config(
+            args.config or DEFAULT_CONFIG_PATH,
+            can_adapter=args.can_adapter, can_port=args.can_port,
+            serial_baudrate=args.serial_baudrate, can_bitrate=args.can_bitrate,
+        )
         if args.mode:
             config.compensation_mode = args.mode
-            print(f"补偿模式被命令行参数覆盖: {args.mode}")
-
-        if args.control_rate:
+        if args.control_rate is not None:
             config.control_rate = args.control_rate
-            print(f"控制频率被命令行参数覆盖: {args.control_rate} Hz")
-
         if args.verbose:
             config.verbose = True
-
-        # Print configuration summary
         print_config_summary(config)
 
-    except Exception as e:
-        print(f"配置加载失败: {e}")
-        print("使用内置默认配置")
-        config = get_default_config()
+        if args.demo == 'preview':
+            if args.slcan_output_ids:
+                raise ValueError("只读试算不能指定出力电机")
+            preview_gravity(config)
+            return 0
 
-    # Run demo or interactive mode based on arguments
-    try:
-        if args.demo:
-            # Direct demo mode (skip menu)
-            if args.demo == 'gravity':
-                demo_gravity_compensation(config)
-            elif args.demo == 'full_dynamics':
-                demo_full_dynamics_compensation(config)
-            elif args.demo == 'comparison':
-                demo_comparison(config)
-            elif args.demo == 'interactive':
-                interactive_mode(config)
-        else:
-            # Interactive menu mode
-            print("\n" + "="*60)
-            print("Mockway机器人 - 实时力矩补偿系统")
-            print("="*60)
-            print("\n请选择演示模式:")
-            print("1. 重力补偿演示")
-            print("2. 完整动力学补偿演示")
-            print("3. 补偿模式对比")
-            print("4. 交互式控制")
-            print("0. 退出")
-
-            choice = input("\n请输入选择 (0-4): ").strip()
-
-            if choice == '1':
-                demo_gravity_compensation(config)
-            elif choice == '2':
-                demo_full_dynamics_compensation(config)
-            elif choice == '3':
-                demo_comparison(config)
-            elif choice == '4':
-                interactive_mode(config)
-            elif choice == '0':
-                print("退出")
-            else:
-                print("无效选择")
-
+        demos = {
+            'gravity': demo_gravity_compensation,
+            'full_dynamics': demo_full_dynamics_compensation,
+            'comparison': demo_comparison,
+            'interactive': interactive_mode,
+        }
+        demo = args.demo
+        if not demo:
+            print("\nMockway 机器人实时力矩补偿系统")
+            if config.can_adapter == "slcan" and not args.slcan_output_ids:
+                print("SLCAN 只读试算，不发送力矩")
+            print("1. 重力补偿演示\n2. 完整动力学补偿演示\n3. 补偿模式对比\n4. 交互式控制\n0. 退出")
+            choice = input("请输入选择 (0-4): ").strip()
+            if choice == '0':
+                return 0
+            if choice not in ('1', '2', '3', '4'):
+                raise ValueError("无效选择")
+            demo = list(demos)[int(choice) - 1]
+        demos[demo](config, slcan_output_ids=args.slcan_output_ids)
+        return 0
     except KeyboardInterrupt:
-        print("\n\n退出")
-    except Exception as e:
-        print(f"\n错误: {e}")
-        import traceback
-        traceback.print_exc()
+        print("\n退出")
+        return 130
+    except Exception as exc:
+        print(f"错误: {exc}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

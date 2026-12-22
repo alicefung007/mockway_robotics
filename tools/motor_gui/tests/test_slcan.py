@@ -13,7 +13,7 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import canable_check
-from dm_motor_driver import DMMotor, MotorError
+from dm_motor_driver import DMMotor, MotorError, MotorType
 from slcan_adapter import SlcanAdapter, decode_frame, encode_frame
 
 
@@ -151,6 +151,19 @@ class TestSlcan(unittest.TestCase):
     def test_wrong_master(self):
         with FakeCanable() as fake:
             self.assertEqual(self.cli(fake, "--motor", "1", "--master-id", "6", "--seconds", "0.2")[0], 2)
+
+    def test_dm4340_mit_velocity_mapping(self):
+        for motor_id in (2, 3):
+            bus = Mock()
+            motor = DMMotor(bus, motor_id, 0, MotorType.DM4340)
+            for velocity, code in ((-10, 0), (-5, 1023), (5, 3071), (10, 4095)):
+                with self.subTest(motor=motor_id, velocity=velocity):
+                    motor.control_mit(p_des=0, v_des=velocity, kp=0, kd=0, t_ff=0)
+                    _, data = bus.send_can_frame.call_args[0]
+                    self.assertEqual((data[2] << 4) | (data[3] >> 4), code)
+                    feedback = bytes([motor_id, 0x80, 0, code >> 4, (code & 15) << 4, 0, 25, 25])
+                    motor._on_can_frame(0, feedback, 0)
+                    self.assertAlmostEqual(motor.get_state().velocity, velocity, delta=20 / 4095)
 
     def test_feedback_filter(self):
         motor = DMMotor(Mock(), 1, 0)

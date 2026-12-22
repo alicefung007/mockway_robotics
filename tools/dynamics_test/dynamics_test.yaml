@@ -3,8 +3,9 @@
 
 # CAN 通信配置
 can:
+  adapter: "witmotion"        # 维特 USB-CAN 或 "slcan"（CANable）
   port: "COM8"                # CAN适配器串口号 (Windows: COMx, Linux: /dev/ttyUSBx)
-  serial_baudrate: 921600     # 串口波特率（USB-CAN适配器通信）
+  # serial_baudrate: 921600   # 未指定时维特使用 921600，SLCAN 使用 115200
   can_baudrate: 1000000       # CAN总线波特率
 
 # 电机配置列表（支持多个电机）
@@ -42,6 +43,7 @@ motors:
   - id: 6
     type: "DM_J4310_2EC"
     master_id: 0
+    slcan_feedback_only: true               # SLCAN 仅查询 J6 状态，不发送控制指令
     direction: 1                            # 旋转方向: 1=正向(与关节同向), -1=反向(与关节反向)
     description: "Joint 6 - Wrist Yaw"
 

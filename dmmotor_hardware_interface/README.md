@@ -47,7 +47,7 @@ ROS2 Control hardware interface plugin for DM motors (DM-J4310-2EC and DM4340) s
 
 **DM4340:**
 - Max Position: ±12.5 rad
-- Max Velocity: 8.0 rad/s
+- MIT velocity mapping range ±10.0 rad/s
 - Max Torque: 28.0 Nm
 
 ## Prerequisites
