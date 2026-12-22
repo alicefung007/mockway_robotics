@@ -7,6 +7,8 @@ can:
   port: "COM8"                # CAN适配器串口号 (Windows: COMx, Linux: /dev/ttyUSBx)
   # serial_baudrate: 921600   # 未指定时维特使用 921600，SLCAN 使用 115200
   can_baudrate: 1000000       # CAN总线波特率
+  # 仅适用于本机械臂的 SLCAN 竖直卡位基准，路径相对于此 YAML
+  slcan_zero_file: "../../doc/竖直卡位读数-20261222-211027.csv"
 
 # 电机配置列表（支持多个电机）
 motors:
@@ -38,6 +40,8 @@ motors:
     type: "DM_J4310_2EC"
     master_id: 0
     direction: 1                            # 旋转方向: 1=正向(与关节同向), -1=反向(与关节反向)
+    # 2026-12-22 法兰背向 J4，按旧基准的 +359.569° 反推新零点。保留多圈读数。
+    slcan_zero_correction: {reference_u16: 16598, aligned_u16: 33049}
     description: "Joint 5 - Wrist Roll"
 
   - id: 6

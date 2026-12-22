@@ -28,6 +28,7 @@ class FakeCanable:
         self.open_reply = b"\r"
         self.respond = True
         self.enabled = set()
+        self.positions = {}
 
     def __enter__(self):
         self.reader.start()
@@ -62,7 +63,8 @@ class FakeCanable:
                         elif line[5:] == b"FFFFFFFFFFFFFFFD":
                             self.enabled.discard(motor)
                     status = motor + (16 if motor in self.enabled else 0)
-                    reply = f"t0008{status:02x}{32768+motor*100:04x}7ff7ff191a\r".encode()
+                    position = self.positions.get(motor, 32768 + motor * 100)
+                    reply = f"t0008{status:02x}{position:04x}7ff7ff191a\r".encode()
                     # Other bus traffic, split feedback and optional timestamp.
                     os.write(self.master, b"z\rT000000010\rt7FE801FFFFFF00000000\r" + reply[:8])
                     time.sleep(0.001)

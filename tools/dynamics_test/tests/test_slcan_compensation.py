@@ -1,5 +1,6 @@
 """Offline tests. Only the fake CANable's newly allocated PTY is opened."""
 import contextlib
+import csv
 import io
 import signal
 import subprocess
@@ -17,13 +18,27 @@ sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent / "motor_gui/tests"))
 from test_slcan import FakeCanable
 import realtime_torque_compensation as rtc
-from config_loader import load_config
+from config_loader import load_config, load_slcan_zero
 from dm_motor_driver import WitMotionUSBCAN
 from slcan_adapter import SlcanAdapter, decode_frame
 
 
+ZERO_FILE = HERE.parents[1] / 'doc' / '竖直卡位读数-20261222-211027.csv'
+J5_ALIGNED = 33049  # +359.569 degrees measured against the original 16598 reference
+
+
+def reference_rows():
+    with ZERO_FILE.open(encoding='utf-8') as f:
+        return list(csv.DictReader(f))
+
+
 def frames(bus):
     return [decode_frame(line) for line in bus.commands if line.startswith(b't')]
+
+
+def set_wrist_reference(bus):
+    bus.positions[5] = J5_ALIGNED
+    bus.positions[6] = int(reference_rows()[5]['position_u16'])
 
 
 class SlcanCompensationTest(unittest.TestCase):
@@ -36,6 +51,8 @@ class SlcanCompensationTest(unittest.TestCase):
 
     def controller(self, *ids):
         bus = self.stack.enter_context(FakeCanable())
+        if ids:
+            set_wrist_reference(bus)
         cfg = load_config(can_adapter='slcan', can_port=bus.port)
         ctrl = rtc.RealtimeTorqueController(cfg, slcan_output_ids=ids)
         self.stack.callback(ctrl.shutdown)
@@ -43,6 +60,8 @@ class SlcanCompensationTest(unittest.TestCase):
         return bus, ctrl
 
     def test_adapter_defaults_yaml_and_cli(self):
+        self.assertIsNone(load_config().slcan_zero_file)
+        self.assertIsNone(load_config().motors[4].slcan_zero_correction)
         data = yaml.safe_load(rtc.DEFAULT_CONFIG_PATH.read_text(encoding='utf-8'))
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / 'config.yaml'
@@ -53,7 +72,12 @@ class SlcanCompensationTest(unittest.TestCase):
             self.assertEqual(legacy.can_adapter.baudrate, 921600)
             data['can'].update(adapter='slcan', can_baudrate=500000)
             path.write_text(yaml.safe_dump(data))
+            with self.assertRaisesRegex(ValueError, 'slcan_zero_file'):
+                load_config(path)
+            del data['motors'][4]['slcan_zero_correction']
+            path.write_text(yaml.safe_dump(data))
             slcan = rtc.RealtimeTorqueController(load_config(path))
+            self.assertIsNone(slcan.config.slcan_zero_file)
             self.assertIsInstance(slcan.can_adapter, SlcanAdapter)
             self.assertEqual(slcan.can_adapter.baudrate, 115200)
             self.assertEqual(slcan.can_adapter.can_baudrate, 500000)
@@ -64,6 +88,98 @@ class SlcanCompensationTest(unittest.TestCase):
             path.write_text(yaml.safe_dump(data))
             with self.assertRaises(ValueError):
                 load_config(path)
+
+    def test_corrected_vertical_zero_and_multiturn_offsets(self):
+        bus, ctrl = self.controller()
+        self.assertEqual(ctrl.config.slcan_zero_file, ZERO_FILE)
+        for row in reference_rows():
+            ctrl._unified_can_callback(0, bytes.fromhex(row['feedback_hex']), 0)
+        states = [m.get_state() for m in ctrl.motors]
+        with patch.object(ctrl._slcan, 'states', return_value=states):
+            original_q, _ = ctrl.get_current_state()
+            self.assertAlmostEqual(np.rad2deg(original_q[4]), -359.569, places=3)
+            states[4].position = J5_ALIGNED / 65535 * 25 - 12.5
+            q, v = ctrl.get_current_state()
+            np.testing.assert_allclose(q, 0, atol=1e-12)
+            np.testing.assert_allclose(ctrl.compute_compensation_torque(q, v), 0, atol=1e-12)
+            np.testing.assert_allclose(v, np.array([s.velocity for s in states]) * [1, 1, -1, 1, 1, 1])
+
+            states[2].position += 25 / 65535
+            states[4].position += 2 * np.pi
+            states[5].position -= 2 * np.pi
+            q, _ = ctrl.get_current_state()
+            np.testing.assert_allclose(q, [0, 0, -25 / 65535, 0, 2 * np.pi, -2 * np.pi], atol=1e-12)
+        self.assertEqual(frames(bus), [])
+
+    def test_j5_correction_is_bound_to_the_original_record(self):
+        config = load_config(can_adapter='slcan', can_port='offline')
+        for change in ({'reference_u16': 16599}, {'aligned_u16': -1}, {'aligned_u16': 65536},
+                       {'aligned_u16': True}, {'aligned_u16': 33049.0}, {'extra': 0}):
+            with self.subTest(change=change):
+                config.motors[4].slcan_zero_correction = dict(reference_u16=16598, aligned_u16=J5_ALIGNED) | change
+                with self.assertRaisesRegex(ValueError, 'J5 零点校正'):
+                    load_slcan_zero(ZERO_FILE, config.motors)
+        config.motors[4].slcan_zero_correction = None
+        self.assertAlmostEqual(load_slcan_zero(ZERO_FILE, config.motors)[4], -6.168268864)
+
+    def test_j5_measured_positions_and_margin(self):
+        bus, ctrl = self.controller()
+        for code, expected_deg in [(31749, -28.414), (33049, 0), (33677, 13.726),
+                                   (41294, 180.210), (46155, 286.457)]:
+            bus.positions[5] = code
+            q, _ = ctrl.get_current_state()
+            self.assertAlmostEqual(np.rad2deg(q[4]), expected_deg, places=3)
+        model = ctrl.dynamics.model
+        self.assertAlmostEqual(model.lowerPositionLimit[4], -0.146)
+        self.assertAlmostEqual(model.upperPositionLimit[4], 4.650)
+        self.assertGreaterEqual(np.rad2deg(model.lowerPositionLimit[4]) + 28.414, 20)
+        self.assertGreaterEqual(286.457 - np.rad2deg(model.upperPositionLimit[4]), 20)
+        self.assertEqual({i for i, _ in frames(bus)}, {0x7ff})
+
+    def test_j5_endpoint_and_margin_refuse_enable_without_sending_control(self):
+        bus, ctrl = self.controller(1, 2, 3, 4, 5)
+        for code in (31749, 32000, 45500, 46155):
+            bus.positions[5] = code
+            with self.subTest(code=code), self.assertRaisesRegex(RuntimeError, 'URDF 限位.*J5'):
+                ctrl.start_control('gravity')
+        self.assertFalse(bus.enabled)
+        self.assertEqual({i for i, _ in frames(bus)}, {0x7ff})
+
+    def test_j5_correction_preserves_motor_position_in_mit_commands(self):
+        bus, ctrl = self.controller(1, 2, 3, 4, 5)
+        bus.positions[5] = 41294
+        ctrl.start_control('gravity')
+        self.assertTrue(bus.wait_for(lambda: len(frames(bus)) >= 18))
+        ctrl.stop_control()
+        ctrl.wait_control()
+        sent = [data for mid, data in frames(bus) if mid == 5]
+        self.assertGreater(len(sent), 2)
+        for data in sent[1:-1]:
+            self.assertAlmostEqual(int.from_bytes(data[:2], 'big'), 41294, delta=1)
+        self.assertFalse(bus.enabled)
+
+    def test_zero_file_relative_to_yaml_and_invalid_records_rejected(self):
+        data = yaml.safe_load(rtc.DEFAULT_CONFIG_PATH.read_text(encoding='utf-8'))
+        data['can']['slcan_zero_file'] = 'zero.csv'
+        rows = reference_rows()
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'config.yaml'
+            path.write_text(yaml.safe_dump(data), encoding='utf-8')
+            cfg = load_config(path, can_adapter='slcan', can_port='unused')
+            zero = path.with_name('zero.csv')
+            self.assertEqual(cfg.slcan_zero_file, zero.resolve())
+            with self.assertRaises(FileNotFoundError):
+                rtc.RealtimeTorqueController(cfg)
+            for changes in ({'joint': 'J4'}, {'direction': '1'}, {'joint_rad': 'nan'},
+                            {'joint_rad': '1.996452277'}, {'position_u16': '38002'},
+                            {'feedback_hex': '0494717ff7fb1b19'}):
+                with self.subTest(changes=changes):
+                    with zero.open('w', encoding='utf-8', newline='') as f:
+                        writer = csv.DictWriter(f, fieldnames=rows[0].keys())
+                        writer.writeheader()
+                        writer.writerows([*rows[:2], dict(rows[2], **changes), *rows[3:]])
+                    with self.assertRaises(ValueError):
+                        rtc.RealtimeTorqueController(cfg)
 
     def test_bad_configuration_never_opens_port(self):
         with patch.object(SlcanAdapter, 'open') as slcan, patch.object(WitMotionUSBCAN, 'open') as wit:
@@ -86,6 +202,7 @@ class SlcanCompensationTest(unittest.TestCase):
                                '--can-bitrate', '500000', '--demo', 'preview'])
             self.assertEqual(result, 0, self.out.getvalue())
             self.assertIn('关节重力矩试算', self.out.getvalue())
+            self.assertIn('相对竖直卡位的关节角度', self.out.getvalue())
             self.assertTrue(bus.wait_for(lambda: len(bus.commands) >= 10))
             self.assertEqual(bus.commands[:3], [b'C', b'S6', b'O'])
             self.assertEqual(frames(bus), [(0x7ff, bytes([i, 0, 0xcc, 0, 0, 0, 0, 0]))
@@ -115,7 +232,9 @@ class SlcanCompensationTest(unittest.TestCase):
         ctrl.stop_control()
         ctrl.wait_control()
         snap = ctrl.get_state_snapshot()
-        q = ((32768 + np.arange(1, 7) * 100) * 25 / 65535 - 12.5) * [1, 1, -1, 1, 1, 1]
+        reference = np.array([int(row['position_u16']) for row in reference_rows()])
+        reference[4] = J5_ALIGNED
+        q = (32768 + np.arange(1, 7) * 100 - reference) * 25 / 65535 * [1, 1, -1, 1, 1, 1]
         np.testing.assert_allclose(snap['q'], q)
         np.testing.assert_allclose(snap['tau'], ctrl.dynamics.compute_gravity(q), atol=1e-12)
         with self.assertRaises(RuntimeError):
@@ -123,6 +242,38 @@ class SlcanCompensationTest(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             ctrl.enable_motors()
         self.assertEqual({i for i, data in frames(bus)}, {0x7ff})
+
+    def test_read_only_retries_only_missing_j5_before_polling_j6(self):
+        bus, ctrl = self.controller()
+        ctrl.get_current_state()
+        j5 = ctrl.motors[4]
+        previous = j5.get_state().timestamp
+        receive = j5._on_can_frame
+        dropped = False
+
+        def drop_first_j5(frame_id, data, frame_type):
+            nonlocal dropped
+            if data[0] == 5 and not dropped:
+                dropped = True
+                return
+            receive(frame_id, data, frame_type)
+
+        with patch.object(j5, '_on_can_frame', side_effect=drop_first_j5):
+            ctrl.get_current_state()
+        self.assertGreater(j5.get_state().timestamp, previous)
+        self.assertEqual(frames(bus), [(0x7ff, bytes([i, 0, 0xcc, 0, 0, 0, 0, 0]))
+                                      for i in [1, 2, 3, 4, 5, 6, 1, 2, 3, 4, 5, 5, 6]])
+
+    def test_read_only_persistent_loss_stops_without_reusing_previous_j5(self):
+        bus, ctrl = self.controller()
+        ctrl.get_current_state()
+        with patch.object(ctrl.motors[4], '_on_can_frame'):
+            ctrl.start_control('gravity')
+            with self.assertRaisesRegex(TimeoutError, r'电机 \[5\] 反馈超时'):
+                ctrl.wait_control(1)
+        self.assertEqual([data[0] for _, data in frames(bus)[6:]], [1, 2, 3, 4, 5, 5])
+        self.assertEqual({mid for mid, _ in frames(bus)}, {0x7ff})
+        np.testing.assert_array_equal(ctrl.get_state_snapshot()['tau'], np.zeros(6))
 
     def test_interactive_menu_never_enables_before_start(self):
         with FakeCanable() as bus, patch('builtins.input', return_value='0'):
@@ -134,6 +285,7 @@ class SlcanCompensationTest(unittest.TestCase):
 
     def test_cli_interrupt_reports_unconfirmed_disable(self):
         with FakeCanable() as bus:
+            set_wrist_reference(bus)
             # Simulate the loss of feedback while stopping the virtual motor.
             def choice(prompt=''):
                 if prompt:
@@ -148,7 +300,10 @@ class SlcanCompensationTest(unittest.TestCase):
             self.assertEqual(result, 1, self.out.getvalue())
             self.assertIn('无法确认失能', self.out.getvalue())
             self.assertTrue(bus.wait_for(lambda: bus.commands[-1] == b'C'))
-            self.assertEqual(frames(bus)[-1], (2, bytes.fromhex('FFFFFFFFFFFFFFFD')))
+            self.assertEqual(frames(bus)[-2:], [
+                (2, bytes.fromhex('FFFFFFFFFFFFFFFD')),
+                (0x7ff, bytes.fromhex('0200CC0000000000')),
+            ])
 
     def test_selected_outputs_and_direction_on_the_wire(self):
         bus, ctrl = self.controller(2, 3)
@@ -166,6 +321,7 @@ class SlcanCompensationTest(unittest.TestCase):
             self.assertEqual(sent[-1], bytes.fromhex('FFFFFFFFFFFFFFFD'))
             self.assertGreater(len(sent), 2)
             for data in sent[1:-1]:
+                self.assertAlmostEqual(int.from_bytes(data[:2], 'big'), 32768 + i * 100, delta=1)
                 value = (int.from_bytes(data[6:], 'big') & 4095) * 56 / 4095 - 28
                 self.assertAlmostEqual(value, sign * tau[i - 1], delta=56 / 4095)
 
@@ -178,6 +334,41 @@ class SlcanCompensationTest(unittest.TestCase):
         self.assertEqual(bus.enabled, {4})
         self.assertEqual({i for i, data in frames(bus)}, {0x7ff})
 
+    def test_wrist_turn_mismatch_refuses_enable_without_wrapping(self):
+        bus, ctrl = self.controller(1, 2, 3, 4, 5)
+        for i, degrees in ((5, 365.579), (6, -724.536)):
+            bus.positions[i] += round(np.deg2rad(degrees) * 65535 / 25)
+        with self.assertRaisesRegex(RuntimeError, r'URDF 限位.*J5 365\.58'):
+            ctrl.start_control('gravity')
+        self.assertIn("只读关节 J6 为 -724.54°", self.out.getvalue())
+        self.assertEqual(frames(bus), [(0x7ff, bytes([i, 0, 0xcc, 0, 0, 0, 0, 0]))
+                                      for i in range(1, 7)])
+        self.assertFalse(bus.enabled)
+
+    def test_feedback_only_wrist_preserves_turns_and_never_receives_control(self):
+        bus, ctrl = self.controller(1, 2, 3, 4, 5)
+        bus.positions[6] -= round(np.deg2rad(724.536) * 65535 / 25)
+        ctrl.start_control('gravity')
+        self.assertTrue(bus.wait_for(lambda: len(frames(bus)) >= 18))
+        ctrl.stop_control()
+        ctrl.wait_control()
+        self.assertAlmostEqual(np.rad2deg(ctrl.get_state_snapshot()['q'][5]), -724.536, places=2)
+        self.assertFalse(any(mid == 6 for mid, _ in frames(bus)))
+        self.assertFalse(bus.enabled)
+
+    def test_wrist_crossing_limit_stops_before_next_torque_and_retains_both_errors(self):
+        bus, ctrl = self.controller(1, 2, 3, 4, 5)
+        ctrl.enable_motors()
+        bus.positions[5] += round(np.deg2rad(365.579) * 65535 / 25)
+        with patch.object(ctrl.motors[1], 'disable', return_value=False):
+            ctrl.start_control('gravity')
+            with self.assertRaisesRegex(RuntimeError, r'控制循环失败.*J5.*无法确认失能.*仍为使能 \[2\]'):
+                ctrl.wait_control(1)
+        self.assertEqual(bus.enabled, {2})
+        # Only the first control sweep completed before the changed position was read.
+        self.assertEqual([i for i, data in frames(bus) if i != 0x7ff and data[:6] != b'\xff' * 6],
+                         [1, 2, 3, 4, 5])
+
     def test_partial_enable_failure_cleans_up_only_requested_axes(self):
         bus, ctrl = self.controller(2, 3, 4)
         with patch.object(ctrl.motors[2], 'enable', return_value=False):
@@ -185,6 +376,53 @@ class SlcanCompensationTest(unittest.TestCase):
                 ctrl.start_control()
         self.assertFalse(bus.enabled)
         self.assertEqual([i for i, data in frames(bus) if i != 0x7ff], [2, 2, 3])
+
+    def test_lost_enable_ack_stops_before_next_axis_and_reports_both_failures(self):
+        bus, ctrl = self.controller(1, 2, 3, 4, 5)
+        j2, j4 = ctrl.motors[1], ctrl.motors[3]
+        receive2, receive4 = j2._on_can_frame, j4._on_can_frame
+
+        def drop_enable(frame_id, data, frame_type):
+            if frame_id == 0 and data[0] == 0x14:
+                return
+            receive4(frame_id, data, frame_type)
+
+        def drop_disable_and_readback(frame_id, data, frame_type):
+            if frame_id == 0 and data[0] == 2 and j2.get_state().enabled:
+                return
+            receive2(frame_id, data, frame_type)
+
+        with patch.object(j4, '_on_can_frame', side_effect=drop_enable), \
+                patch.object(j2, '_on_can_frame', side_effect=drop_disable_and_readback):
+            with self.assertRaisesRegex(RuntimeError, r'使能阶段失败.*\[4\].*无法确认失能.*\[2\]'):
+                ctrl.start_control('gravity')
+        self.assertEqual(frames(bus)[6:], [
+            *((i, bytes.fromhex('FFFFFFFFFFFFFFFC')) for i in range(1, 5)),
+            *((i, bytes.fromhex('FFFFFFFFFFFFFFFD')) for i in range(1, 5)),
+            (0x7ff, bytes.fromhex('0200CC0000000000')),
+        ])
+
+    def test_lost_disable_ack_confirmed_only_by_fresh_status(self):
+        bus, ctrl = self.controller(1, 2, 3, 4, 5)
+        ctrl.enable_motors()
+        j2 = ctrl.motors[1]
+        receive = j2._on_can_frame
+        dropped = False
+
+        def drop_first_disabled(frame_id, data, frame_type):
+            nonlocal dropped
+            if frame_id == 0 and data[0] == 2 and not dropped:
+                dropped = True
+                return
+            receive(frame_id, data, frame_type)
+
+        with patch.object(j2, '_on_can_frame', side_effect=drop_first_disabled):
+            ctrl.disable_motors()
+        self.assertFalse(j2.get_state().enabled)
+        self.assertEqual(frames(bus)[12:], [
+            *((i, bytes.fromhex('FFFFFFFFFFFFFFFD')) for i in range(1, 6)),
+            (0x7ff, bytes.fromhex('0200CC0000000000')),
+        ])
 
     def test_missing_feedback_stops_loop_and_disables(self):
         bus, ctrl = self.controller(2)
@@ -196,8 +434,31 @@ class SlcanCompensationTest(unittest.TestCase):
             ctrl.start_control()
             with self.assertRaisesRegex(TimeoutError, '反馈超时'):
                 ctrl.wait_control(1.0)
+            self.assertEqual(req.call_count, 3)  # Preflight, enable, first tick. No retry.
         self.assertFalse(bus.enabled)
         self.assertEqual(len([i for i, data in frames(bus) if i == 2]), 3)
+
+    def test_gravity_j5_feedback_loss_disables_all_five_outputs_without_retry(self):
+        outputs = (1, 2, 3, 4, 5)
+        bus, ctrl = self.controller(*outputs)
+        j5 = ctrl.motors[4]
+        receive = j5._on_can_frame
+
+        def lose_j5_mit_reply(frame_id, data, frame_type):
+            # Let preflight, enable and disable through. Lose the first MIT reply.
+            if frame_id == 0 and data[0] == 0x15 and j5.get_state().enabled:
+                return
+            receive(frame_id, data, frame_type)
+
+        with patch.object(j5, '_on_can_frame', side_effect=lose_j5_mit_reply):
+            ctrl.start_control('gravity')
+            with self.assertRaisesRegex(TimeoutError, r'电机 \[5\] 反馈超时'):
+                ctrl.wait_control(1)
+        self.assertFalse(bus.enabled)
+        commands = [(mid, data) for mid, data in frames(bus) if mid != 0x7ff]
+        self.assertEqual([mid for mid, _ in commands], list(outputs) * 3)
+        for _, data in commands[-5:]:
+            self.assertEqual(data, bytes.fromhex('FFFFFFFFFFFFFFFD'))
 
     def test_unconfirmed_disable_reports_error(self):
         bus, ctrl = self.controller(2)
@@ -214,7 +475,8 @@ class SlcanCompensationTest(unittest.TestCase):
         bus.respond = False
         with self.assertRaises(TimeoutError):
             ctrl.start_control()
-        self.assertEqual({mid for mid, _ in frames(bus)}, {0x7ff})
+        # Abort at the first missing response. Never send the rest of the sweep.
+        self.assertEqual(frames(bus), [(0x7ff, bytes.fromhex('0100CC0000000000'))])
 
     def test_failing_send_stops_loop_and_disables(self):
         bus, ctrl = self.controller(2, 3)

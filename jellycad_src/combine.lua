@@ -175,7 +175,8 @@ local j1_limit = { lower = -6.28, upper = 6.28, velocity = 3.14, effort = 9 }
 local j2_limit = { lower = -6.28, upper = 6.28, velocity = 3.14, effort = 9 }
 local j3_limit = { lower = -3.14, upper = 3.14, velocity = 3.14, effort = 9 }
 local j4_limit = { lower = -6.28, upper = 6.28, velocity = 3.14, effort = 3 }
-local j5_limit = { lower = -6.28, upper = 6.28, velocity = 3.14, effort = 3 }
+-- J5 法兰朝外为零，实测两端各内收 20°，再向内取整到 0.001 rad。
+local j5_limit = { lower = -0.146, upper = 4.650, velocity = 3.14, effort = 3 }
 local j6_limit = { lower = -6.28, upper = 6.28, velocity = 3.14, effort = 3 }
 local urdf = link.new("base_link", base_link)
 local joint1 = urdf:add(joint.new("joint1", joint_axes[1], "revolute", j1_limit))

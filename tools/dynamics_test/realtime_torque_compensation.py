@@ -31,7 +31,7 @@ from slcan_motors import SlcanMotorGroup
 
 # Import configuration loader
 from config_loader import (SERIAL_DEFAULTS, DynamicsTestConfig, get_default_config,
-                           load_config, print_config_summary, validate_config)
+                           load_config, load_slcan_zero, print_config_summary, validate_config)
 
 # Default configuration file path
 DEFAULT_CONFIG_PATH = Path(__file__).parent / "dynamics_test.yaml"
@@ -161,6 +161,9 @@ class RealtimeTorqueController:
 
         # Motor directions (1=forward, -1=reverse)
         self.motor_directions = np.array([m.direction for m in config.motors])
+        self._joint_zero = None
+        if self.is_slcan and config.slcan_zero_file is not None:
+            self._joint_zero = np.array(load_slcan_zero(config.slcan_zero_file, config.motors))
 
         # Control parameters
         self.control_rate = config.control_rate  # Hz
@@ -270,9 +273,19 @@ class RealtimeTorqueController:
         if self.is_slcan:
             self._slcan = SlcanMotorGroup(self.can_adapter, self.motors, self.output_ids)
             if self.preview:
-                print("SLCAN 只读试算，不使能或发送力矩。角度未扣除软件零点。")
+                print("SLCAN 只读试算，不使能或发送力矩。")
             else:
-                print(f"SLCAN 出力电机 ID: {sorted(self.output_ids)}，角度未扣除软件零点")
+                print(f"SLCAN 出力电机 ID: {sorted(self.output_ids)}")
+            if self._joint_zero is None:
+                print("未配置软件零点，角度仅做方向换算。")
+            else:
+                print(f"已加载竖直卡位软件零点 {self.config.slcan_zero_file}")
+                model = self.dynamics.model
+                for i, motor in enumerate(self.config.motors):
+                    if motor.slcan_zero_correction is not None:
+                        print(f"J{i + 1} 校正后基准 {np.rad2deg(self._joint_zero[i]):.3f}°，"
+                              f"URDF 工作范围 {np.rad2deg(model.lowerPositionLimit[i]):.3f}°"
+                              f" 至 {np.rad2deg(model.upperPositionLimit[i]):.3f}°")
         if not self.can_adapter.open():
             raise RuntimeError("无法打开CAN适配器")
         if not self.is_slcan:
@@ -282,7 +295,7 @@ class RealtimeTorqueController:
     def enable_motors(self):
         """Enable explicitly selected motors on SLCAN, or all on WitMotion."""
         if self.is_slcan:
-            return self._slcan.enable()
+            return self._slcan.enable(self._joint_state)
         print("\n使能电机...")
         for motor in self.motors:
             motor.enable()
@@ -332,17 +345,39 @@ class RealtimeTorqueController:
             q: Joint positions (num_motors,)
             v: Joint velocities (num_motors,)
         """
+        states = self._slcan.states() if self.is_slcan else [m.get_state() for m in self.motors]
+        return self._joint_state(states)
+
+    def _joint_state(self, states):
         q = np.zeros(self.num_motors)
         v = np.zeros(self.num_motors)
-
-        # First collect all motor states to avoid potential reference issues
-        states = self._slcan.states() if self.is_slcan else [m.get_state() for m in self.motors]
-
-        # Then process them with motor direction conversion
         for i, state in enumerate(states):
             # Apply motor direction (convert motor coordinates to joint coordinates)
             q[i] = state.position * self.motor_directions[i]
             v[i] = state.velocity * self.motor_directions[i]
+
+        # 基准已在关节坐标系中，保留多圈角度，不修改电机原始反馈。
+        if self._joint_zero is not None:
+            q -= self._joint_zero
+
+        if self.output_ids:
+            model = self.dynamics.model
+            lower, upper = model.lowerPositionLimit, model.upperPositionLimit
+            if not np.isfinite(q).all():
+                raise RuntimeError("关节角含非有限值，停止出力")
+            outside = (q < lower) | (q > upper)
+            if not self._slcan.active:
+                for i in np.flatnonzero(outside & ~self._output_mask):
+                    print(f"提示：只读关节 J{i + 1} 为 {np.rad2deg(q[i]):.2f}°，"
+                          "超出 URDF 限位，保留多圈反馈。")
+            invalid = np.flatnonzero(outside & self._output_mask)
+            if invalid.size:
+                details = "、".join(
+                    f"J{i + 1} {np.rad2deg(q[i]):.2f}°"
+                    f"（允许 {np.rad2deg(lower[i]):.2f}° 至 {np.rad2deg(upper[i]):.2f}°）"
+                    for i in invalid
+                )
+                raise RuntimeError(f"出力关节超出 URDF 限位：{details}。请核对多圈读数和零点。")
 
         return q, v
 
@@ -466,7 +501,10 @@ class RealtimeTorqueController:
                 if self.is_slcan:
                     self.disable_motors()
             except Exception as exc:
-                self._control_error = exc
+                if self._control_error is None:
+                    self._control_error = exc
+                else:
+                    self._control_error = RuntimeError(f"控制循环失败：{self._control_error}；{exc}")
                 print(exc)
             finally:
                 self._stop_event.set()
@@ -767,7 +805,8 @@ def preview_gravity(config):
         controller.setup()
         q, v = controller.get_current_state()
         tau = controller.compute_compensation_torque(q, v, mode="gravity")
-        print("未扣除软件零点的关节角度 (°):", np.round(np.rad2deg(q), 3))
+        label = "相对竖直卡位的关节角度" if config.slcan_zero_file else "未扣除软件零点的关节角度"
+        print(f"{label} (°):", np.round(np.rad2deg(q), 3))
         print("关节重力矩试算 (N·m):", np.round(tau, 4))
     finally:
         controller.shutdown()
