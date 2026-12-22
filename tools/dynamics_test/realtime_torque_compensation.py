@@ -161,6 +161,11 @@ class RealtimeTorqueController:
 
         # Motor directions (1=forward, -1=reverse)
         self.motor_directions = np.array([m.direction for m in config.motors])
+        self._gravity_trims = [
+            (i, motor.slcan_gravity_scale, self.dynamics.model.effortLimit[i])
+            for i, motor in enumerate(config.motors)
+            if self.is_slcan and motor.slcan_gravity_scale != 1.0
+        ]
         self._joint_zero = None
         if self.is_slcan and config.slcan_zero_file is not None:
             self._joint_zero = np.array(load_slcan_zero(config.slcan_zero_file, config.motors))
@@ -396,8 +401,13 @@ class RealtimeTorqueController:
         if mode == "none":
             return np.zeros(self.num_motors)
         elif mode == "gravity":
-            # Gravity compensation only
-            tau = self.dynamics.compute_gravity(q)
+            # Scale signed gravity in joint coordinates, before the motor direction mapping.
+            tau = self.dynamics.compute_gravity(q).copy()
+            for i, scale, limit in self._gravity_trims:
+                adjusted = tau[i] * scale
+                if not np.isfinite(adjusted):
+                    raise RuntimeError(f"J{i + 1} 重力补偿力矩含非有限值")
+                tau[i] = np.clip(adjusted, -limit, limit)
         elif mode == "full_dynamics":
             # Full inverse dynamics (gravity + coriolis + inertia)
             # Compute acceleration from velocity differentiation

@@ -44,6 +44,7 @@ class MotorConfig:
     direction: int = 1  # 电机旋转方向: 1=正向(与关节同向), -1=反向(与关节反向)
     slcan_feedback_only: bool = False
     slcan_zero_correction: Optional[Dict[str, int]] = None
+    slcan_gravity_scale: float = 1.0
 
 
 @dataclass
@@ -204,7 +205,7 @@ def validate_config(config: DynamicsTestConfig) -> List[str]:
     if config.can_adapter == "slcan":
         if config.can_baudrate not in BITRATES:
             errors.append(f"SLCAN 不支持 CAN 速率 {config.can_baudrate}")
-        for m in config.motors:
+        for joint, m in enumerate(config.motors, start=1):
             if type(m.motor_id) is not int or not 1 <= m.motor_id <= 15:
                 errors.append("SLCAN 电机 ID 必须是 1–15 的整数")
             if type(m.master_id) is not int or not 0 <= m.master_id < 0x7FF or m.master_id in motor_ids:
@@ -215,6 +216,12 @@ def validate_config(config: DynamicsTestConfig) -> List[str]:
                 errors.append("slcan_feedback_only 必须是布尔值")
             if m.slcan_zero_correction is not None and config.slcan_zero_file is None:
                 errors.append("slcan_zero_correction 需要 can.slcan_zero_file")
+            scale = m.slcan_gravity_scale
+            # 仅本机 J2 使用扩大的微调范围，J3 虽然同型号，仍沿用原上限。
+            is_j2 = joint == 2 and m.motor_id == 2 and m.motor_type == MotorType.DM4340
+            max_scale = 1.08 if is_j2 else 1.05
+            if type(scale) not in (int, float) or not 0.95 <= scale <= max_scale:
+                errors.append(f"电机 {m.motor_id} 的 slcan_gravity_scale 必须是 0.95 至 {max_scale:.2f} 之间的数值")
 
     # 验证控制频率
     if config.control_rate <= 0:
@@ -279,6 +286,7 @@ def load_config(config_path: Optional[str] = None, *, can_adapter=None, can_port
             direction=m.get("direction", 1),
             slcan_feedback_only=m.get("slcan_feedback_only", False),
             slcan_zero_correction=m.get("slcan_zero_correction") if adapter == "slcan" else None,
+            slcan_gravity_scale=m.get("slcan_gravity_scale", 1.0) if adapter == "slcan" else 1.0,
         )
         for m in data.get("motors", [])
     ]
@@ -327,6 +335,8 @@ def print_config_summary(config: DynamicsTestConfig):
         print(f"    主机ID: {motor.master_id}")
         direction_str = "正向(与关节同向)" if motor.direction == 1 else "反向(与关节反向)"
         print(f"    旋转方向: {motor.direction} ({direction_str})")
+        if config.can_adapter == "slcan" and motor.slcan_gravity_scale != 1.0:
+            print(f"    J{i} 重力补偿系数: {motor.slcan_gravity_scale:.3f}（仅 gravity 模式）")
         if motor.description:
             print(f"    描述: {motor.description}")
     print(f"\n控制频率: {config.control_rate} Hz")

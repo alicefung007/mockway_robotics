@@ -45,6 +45,7 @@ if options.preview:
 else:
     args.extend(["--slcan-output-ids", "1", "2", "3", "4", "5"])
     print(f"实机重力补偿  {adapter[0]}  J1–J5 将使能并输出力矩，J6 只读。")
+    print("J5 正向上限沿用旧值，当前走线下的正向行程尚未复核。")
     print("请确认机械臂已有防坠支撑，工作区无人，硬件急停可用。按 Control+C 取消或停止。")
     try:
         for seconds in range(5, 0, -1):

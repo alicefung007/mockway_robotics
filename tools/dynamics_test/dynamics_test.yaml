@@ -22,12 +22,15 @@ motors:
     type: "DM4340"
     master_id: 0
     direction: 1                            # 旋转方向: 1=正向(与关节同向), -1=反向(与关节反向)
+    slcan_gravity_scale: 1.08               # 仅 SLCAN 重力补偿和试算，1.00 恢复模型原值
     description: "Joint 2 - Elbow"
 
   - id: 3
     type: "DM4340"
     master_id: 0
     direction: -1                           # 旋转方向: 1=正向(与关节同向), -1=反向(与关节反向)
+    # 2026-12-22 22:29:33 卡位完全对齐时实测，旧基准下为 +359.634°。
+    slcan_zero_correction: {reference_u16: 38001, aligned_u16: 21547}
     description: "Joint 3 - Forearm"
 
   - id: 4
