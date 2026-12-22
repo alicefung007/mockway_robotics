@@ -4,7 +4,7 @@
          type="dmmotor_hardware_interface::DMMototHardwareInterface"
          base_class_type="hardware_interface::SystemInterface">
     <description>
-      Hardware interface for DM motors (DM-J4310-2EC and DM4340) using SocketCAN.
+      Hardware interface for DM motors (DM-J4310-2EC and DM4340) using SocketCAN, WitMotion USB-CAN or CANable SLCAN.
       Supports MIT control mode for position/velocity control.
     </description>
   </class>

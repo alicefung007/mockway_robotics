@@ -15,11 +15,28 @@
 #include "rclcpp/rclcpp.hpp"
 
 // CAN通信相关头文件
+#include "slcan.hpp"
+#include <cmath>
+#include <set>
+#ifdef __linux__
 #include <linux/can.h>
 #include <linux/can/raw.h>
 #include <sys/socket.h>
 #include <sys/ioctl.h>
 #include <net/if.h>
+#else
+// Only used as an in-memory representation on systems without SocketCAN.
+struct can_frame {
+  uint32_t can_id;
+  uint8_t can_dlc;
+  uint8_t data[8];
+};
+constexpr uint32_t CAN_EFF_FLAG = 0x80000000U;
+#ifdef __APPLE__
+#include <sys/ioctl.h>
+#include <IOKit/serial/ioss.h>
+#endif
+#endif
 #include <unistd.h>
 #include <cstring>
 #include <fcntl.h>    // O_NONBLOCK 定义在此
@@ -32,6 +49,7 @@ namespace dmmotor_hardware_interface
 enum CanType
 {
   SOCKET_CAN,   // Linux SocketCAN
+  SLCAN,        // CANable USB CDC
   USB_CAN       // 维特USB-CAN适配器
 };
 
@@ -39,6 +57,21 @@ class DMMototHardwareInterface : public hardware_interface::SystemInterface
 {
 public:
   RCLCPP_SHARED_PTR_DEFINITIONS(DMMototHardwareInterface)
+
+  ~DMMototHardwareInterface() override { stop_slcan(); }
+
+  hardware_interface::CallbackReturn on_cleanup(const rclcpp_lifecycle::State &) override
+  {
+    stop_slcan();
+    close_usb_can_serial();
+    close_can_socket();
+    return hardware_interface::CallbackReturn::SUCCESS;
+  }
+
+  hardware_interface::CallbackReturn on_shutdown(const rclcpp_lifecycle::State & state) override
+  {
+    return on_cleanup(state);
+  }
 
   hardware_interface::CallbackReturn on_init(const hardware_interface::HardwareInfo & info) override;
   
@@ -113,11 +146,23 @@ private:
     bool is_simulated;  // 是否为仿真电机
     DM_Motor_Type type;
     Limit_param limit_param{};
+    uint8_t status{0};
+    bool enable_requested{false};
+    std::chrono::steady_clock::time_point last_feedback{};
   };
 
   // CAN通信相关
   CanType can_type_{SOCKET_CAN};  // CAN接口类型，默认SocketCAN
-  int can_socket_;                // SocketCAN socket文件描述符
+  Slcan slcan_;
+  int can_bitrate_{1000000};
+  uint32_t master_id_{0};
+  bool slcan_enable_motors_{false};
+  bool slcan_active_{false};
+  std::chrono::steady_clock::time_point next_poll_{};
+  bool request_status(uint32_t id);
+  bool confirm_state(DamiaoMotor & motor, bool enabled);
+  void stop_slcan(bool close_port = true);
+  int can_socket_{-1};                // SocketCAN socket文件描述符
   int serial_fd_{-1};             // USB-CAN串口文件描述符
   int serial_baudrate_{921600};   // USB-CAN串口波特率
   std::string can_interface_;     // CAN接口名称（can0）或串口设备路径（/dev/ttyUSB0）
@@ -140,10 +185,10 @@ private:
   bool receive_can_frame(struct can_frame& frame);
   
   // MIT模式相关函数
-  void enable_motor(uint32_t can_id);
+  bool enable_motor(uint32_t can_id);
   void disable_motor(uint32_t can_id);
   bool reset_motor(uint32_t can_id);
-  void send_mit_command(const DamiaoMotor& motor);
+  bool send_mit_command(const DamiaoMotor& motor);
   bool parse_motor_feedback(const struct can_frame& frame, DamiaoMotor& motor);
   
   // 数据转换函数
@@ -168,32 +213,36 @@ hardware_interface::CallbackReturn DMMototHardwareInterface::on_init(
     return hardware_interface::CallbackReturn::ERROR;
   }
 
-  // 获取CAN接口类型(urdf: ros2_control->hardware->param : <param name="can_type">socketcan</param>)
-  // 默认使用SocketCAN以保持向后兼容
-  auto can_type_it = info_.hardware_parameters.find("can_type");
-  if (can_type_it != info_.hardware_parameters.end()) {
-    if (can_type_it->second == "usb_can" || can_type_it->second == "USB_CAN") {
-      can_type_ = USB_CAN;
-      RCLCPP_INFO(rclcpp::get_logger("DMMototHardwareInterface"), "Using USB-CAN adapter");
-    } else {
-      can_type_ = SOCKET_CAN;
-      RCLCPP_INFO(rclcpp::get_logger("DMMototHardwareInterface"), "Using SocketCAN");
+  const auto & params = info_.hardware_parameters;
+  const auto param = [&params](const std::string & name, const std::string & fallback) {
+    auto it = params.find(name);
+    return it == params.end() ? fallback : it->second;
+  };
+  const auto type = param("can_type", "socketcan");
+  if (type == "usb_can" || type == "USB_CAN") {
+    can_type_ = USB_CAN;
+  } else if (type == "slcan" || type == "SLCAN") {
+    can_type_ = SLCAN;
+  } else if (type != "socketcan" && type != "socket_can" && type != "SOCKET_CAN") {
+    RCLCPP_ERROR(get_logger(), "Unsupported can_type: %s", type.c_str());
+    return hardware_interface::CallbackReturn::ERROR;
+  }
+  can_interface_ = param("can_interface", "");
+  try {
+    auto baud = param("serial_baudrate", "auto");
+    serial_baudrate_ = baud == "auto" ? (can_type_ == SLCAN ? 115200 : 921600) : std::stoi(baud);
+    if (can_type_ == SLCAN) {
+      can_bitrate_ = std::stoi(param("can_bitrate", "1000000"));
+      const auto master = std::stoul(param("master_id", "0"), nullptr, 0);
+      if (master >= 0x7FF) throw std::invalid_argument("master_id");
+      master_id_ = master;
+      slcan_enable_motors_ = param("slcan_enable_motors", "false") == "true";
     }
-  } else {
-    can_type_ = SOCKET_CAN;
-    RCLCPP_INFO(rclcpp::get_logger("DMMototHardwareInterface"), "Using SocketCAN (default)");
+  } catch (const std::exception & e) {
+    RCLCPP_ERROR(get_logger(), "Invalid CAN parameter: %s", e.what());
+    return hardware_interface::CallbackReturn::ERROR;
   }
-
-  // 获取CAN接口名称(urdf: ros2_control->hardware->param : <param name="can_interface">can0</param>)
-  // SocketCAN: can0, USB-CAN: /dev/ttyUSB0
-  can_interface_ = info_.hardware_parameters.at("can_interface");
-
-  // USB-CAN串口波特率（可选，默认921600）
-  auto baudrate_it = info_.hardware_parameters.find("serial_baudrate");
-  if (baudrate_it != info_.hardware_parameters.end()) {
-    serial_baudrate_ = std::stoi(baudrate_it->second);
-  }
-  
+  std::set<uint32_t> ids;
   // 初始化电机列表
   motors_.resize(info_.joints.size());
   
@@ -218,9 +267,18 @@ hardware_interface::CallbackReturn DMMototHardwareInterface::on_init(
       RCLCPP_ERROR(rclcpp::get_logger("DMMototHardwareInterface"), "param <type> is required");
       return hardware_interface::CallbackReturn::ERROR;
     }
-    const auto type = static_cast<DM_Motor_Type>(std::stoi(info_.joints[i].parameters.at("type")));
-    motors_[i].type = type;
-    motors_[i].limit_param = limit_param[type];
+    // The Mockway xacro uses 1=4310, 3=4340. Preserve legacy driver indexing.
+    const int index = std::stoi(info_.joints[i].parameters.at("type")) - (can_type_ == SLCAN ? 1 : 0);
+    if (index < 0 || index >= Num_Of_Motor) return hardware_interface::CallbackReturn::ERROR;
+    motors_[i].type = static_cast<DM_Motor_Type>(index);
+    motors_[i].limit_param = limit_param[index];
+    if (can_type_ == SLCAN && !motors_[i].is_simulated) {
+      const auto id = motors_[i].can_id;
+      if (id == 0 || id > 15 || id == master_id_ || !ids.insert(id).second) {
+        RCLCPP_ERROR(get_logger(), "Invalid or duplicate motor ID: %u", id);
+        return hardware_interface::CallbackReturn::ERROR;
+      }
+    }
     // 方向参数
     if (info_.joints[i].parameters.find("dir") == info_.joints[i].parameters.end()) {
       RCLCPP_ERROR(rclcpp::get_logger("DMMototHardwareInterface"), "param <dir> is required");
@@ -256,6 +314,24 @@ hardware_interface::CallbackReturn DMMototHardwareInterface::on_configure(
 {
   RCLCPP_INFO(rclcpp::get_logger("DMMototHardwareInterface"), "Configuring...");
   if (is_sim_hardware) return hardware_interface::CallbackReturn::SUCCESS;
+
+  if (can_type_ == SLCAN) {
+    if (!slcan_.open_port(can_interface_, serial_baudrate_, can_bitrate_)) {
+      RCLCPP_ERROR(get_logger(), "Cannot configure SLCAN %s at %d / CAN %d",
+                   can_interface_.c_str(), serial_baudrate_, can_bitrate_);
+      return hardware_interface::CallbackReturn::ERROR;
+    }
+    for (auto & motor : motors_) {
+      if (motor.is_simulated) continue;
+      if (!confirm_state(motor, false)) {
+        stop_slcan();
+        return hardware_interface::CallbackReturn::ERROR;
+      }
+      motor.cmd_position = motor.position;
+      RCLCPP_INFO(get_logger(), "SLCAN motor %u position %.4f rad", motor.can_id, motor.position);
+    }
+    return hardware_interface::CallbackReturn::SUCCESS;
+  }
 
   // 根据CAN类型初始化对应接口
   bool init_success = false;
@@ -355,9 +431,37 @@ hardware_interface::CallbackReturn DMMototHardwareInterface::on_activate(
 {
   RCLCPP_INFO(rclcpp::get_logger("DMMototHardwareInterface"), "Activating...");
   
-  // 启用所有电机
+  if (is_sim_hardware) return hardware_interface::CallbackReturn::SUCCESS;
+  if (can_type_ == SLCAN) {
+    for (auto & motor : motors_) {
+      if (!motor.is_simulated && !confirm_state(motor, false)) {
+        stop_slcan();
+        return hardware_interface::CallbackReturn::ERROR;
+      }
+    }
+    if (slcan_enable_motors_) {
+      for (auto & motor : motors_) {
+        if (motor.is_simulated) continue;
+        motor.enable_requested = true;
+        if (!enable_motor(motor.can_id) || !confirm_state(motor, true)) {
+          stop_slcan();
+          return hardware_interface::CallbackReturn::ERROR;
+        }
+        motor.cmd_position = motor.position;
+        motor.cmd_velocity = motor.cmd_effort = 0.0;
+      }
+    } else {
+      RCLCPP_WARN(get_logger(), "SLCAN feedback only. Motor enable and motion commands are blocked.");
+    }
+    slcan_active_ = true;
+    next_poll_ = {};
+    return hardware_interface::CallbackReturn::SUCCESS;
+  }
+
+  // 启用真实电机
   for (const auto& motor : motors_)
   {
+    if (motor.is_simulated) continue;
     enable_motor(motor.can_id);
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
   }
@@ -370,9 +474,14 @@ hardware_interface::CallbackReturn DMMototHardwareInterface::on_deactivate(
 {
   RCLCPP_INFO(rclcpp::get_logger("DMMototHardwareInterface"), "Deactivating...");
 
-  // 禁用所有电机
+  if (can_type_ == SLCAN) {
+    stop_slcan(false);  // INACTIVE keeps the serial port open until cleanup.
+    return hardware_interface::CallbackReturn::SUCCESS;
+  }
+  // 禁用真实电机
   for (const auto& motor : motors_)
   {
+    if (motor.is_simulated) continue;
     disable_motor(motor.can_id);
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
   }
@@ -393,29 +502,36 @@ hardware_interface::CallbackReturn DMMototHardwareInterface::on_deactivate(
 hardware_interface::return_type DMMototHardwareInterface::read(
   const rclcpp::Time & /*time*/, const rclcpp::Duration & /*period*/)
 {
-#if 1
   struct can_frame frame;
-  
-  // 读取CAN帧，非阻塞模式
-  while (receive_can_frame(frame))
-  {
-    // 查找对应的电机并解析反馈数据
-    for (auto& motor : motors_)
-    {
-      if (parse_motor_feedback(frame, motor))
-      {
+  // Limit work per update even if unrelated devices saturate the bus.
+  for (int n = 0; n < 256 && receive_can_frame(frame); ++n) {
+    for (auto & motor : motors_) {
+      if (!motor.is_simulated && parse_motor_feedback(frame, motor)) {
+        if (slcan_active_ && slcan_enable_motors_ && motor.status != 1) {
+          RCLCPP_ERROR(get_logger(), "Motor %u no longer enabled, status %u", motor.can_id, motor.status);
+          stop_slcan();
+          return hardware_interface::return_type::ERROR;
+        }
         break;
       }
     }
   }
-#else
-  for (auto& motor : motors_) {
-    if (!motor.is_simulated) {
-      motor.position = motor.cmd_position;
+  if (slcan_active_) {
+    auto now = std::chrono::steady_clock::now();
+    const bool poll = !slcan_enable_motors_ && now >= next_poll_;
+    const auto timeout = std::chrono::milliseconds(slcan_enable_motors_ ? 250 : 1000);
+    for (const auto & motor : motors_) {
+      if (motor.is_simulated) continue;
+      if (slcan_.failed() || now - motor.last_feedback > timeout ||
+          (poll && !request_status(motor.can_id))) {
+        RCLCPP_ERROR(get_logger(), "SLCAN I/O error or missing feedback from motor %u", motor.can_id);
+        stop_slcan();
+        return hardware_interface::return_type::ERROR;
+      }
     }
+    if (poll) next_poll_ = now + std::chrono::milliseconds(100);
   }
-#endif
-  
+
   // 处理仿真电机：直接将cmd_position赋值给position
   for (auto& motor : motors_) {
     if (motor.is_simulated) {
@@ -429,11 +545,18 @@ hardware_interface::return_type DMMototHardwareInterface::read(
 hardware_interface::return_type DMMototHardwareInterface::write(
   const rclcpp::Time & /*time*/, const rclcpp::Duration & /*period*/)
 {
+  if (can_type_ == SLCAN && (!slcan_active_ || !slcan_enable_motors_)) {
+    return hardware_interface::return_type::OK;
+  }
   // 向每个电机发送MIT模式控制命令（跳过仿真电机）
   for (const auto& motor : motors_)
   {
     if (!motor.is_simulated) {
-      send_mit_command(motor);
+      if (!send_mit_command(motor) && can_type_ == SLCAN) {
+        RCLCPP_ERROR(get_logger(), "Failed to write command for motor %u", motor.can_id);
+        stop_slcan();
+        return hardware_interface::return_type::ERROR;
+      }
     }
     // RCLCPP_INFO(rclcpp::get_logger("DMMototHardwareInterface"), "[%d]cmd_effort:%f", motor.can_id, motor.cmd_effort);
   }
@@ -443,15 +566,26 @@ hardware_interface::return_type DMMototHardwareInterface::write(
 
 bool DMMototHardwareInterface::init_can_socket()
 {
+#ifndef __linux__
+  RCLCPP_ERROR(get_logger(), "SocketCAN requires Linux. Select can_type:=slcan for CANable.");
+  return false;
+#else
   can_socket_ = socket(PF_CAN, SOCK_RAW, CAN_RAW);
   if (can_socket_ < 0)
   {
     return false;
   }
 
-  struct ifreq ifr;
+  struct ifreq ifr{};
+  if (can_interface_.size() >= sizeof(ifr.ifr_name)) {
+    close_can_socket();
+    return false;
+  }
   strcpy(ifr.ifr_name, can_interface_.c_str());
-  ioctl(can_socket_, SIOCGIFINDEX, &ifr);
+  if (ioctl(can_socket_, SIOCGIFINDEX, &ifr) < 0) {
+    close_can_socket();
+    return false;
+  }
 
   struct sockaddr_can addr;
   memset(&addr, 0, sizeof(addr));
@@ -460,7 +594,7 @@ bool DMMototHardwareInterface::init_can_socket()
 
   if (bind(can_socket_, (struct sockaddr *)&addr, sizeof(addr)) < 0)
   {
-    close(can_socket_);
+    close_can_socket();
     return false;
   }
 
@@ -469,6 +603,7 @@ bool DMMototHardwareInterface::init_can_socket()
   fcntl(can_socket_, F_SETFL, flags | O_NONBLOCK);
 
   return true;
+#endif
 }
 
 void DMMototHardwareInterface::close_can_socket()
@@ -512,12 +647,16 @@ bool DMMototHardwareInterface::init_usb_can_serial()
     case 57600:  baud = B57600;  break;
     case 115200: baud = B115200; break;
     case 230400: baud = B230400; break;
+#ifdef __APPLE__
+    case 460800:
+    case 921600: baud = B115200; break;  // IOSSIOSPEED below
+#else
     case 460800: baud = B460800; break;
     case 921600: baud = B921600; break;
+#endif
     default:
-      RCLCPP_WARN(rclcpp::get_logger("DMMototHardwareInterface"),
-                  "Unsupported baudrate %d, using 921600", serial_baudrate_);
-      baud = B921600;
+      close_usb_can_serial();
+      return false;
   }
   cfsetispeed(&tty, baud);
   cfsetospeed(&tty, baud);
@@ -549,6 +688,15 @@ bool DMMototHardwareInterface::init_usb_can_serial()
     return false;
   }
 
+#ifdef __APPLE__
+  if (serial_baudrate_ > 230400) {
+    speed_t custom_rate = serial_baudrate_;
+    if (ioctl(serial_fd_, IOSSIOSPEED, &custom_rate) != 0) {
+      close_usb_can_serial();
+      return false;
+    }
+  }
+#endif
   // 清空缓冲区
   tcflush(serial_fd_, TCIOFLUSH);
   usb_can_rx_buffer_.clear();
@@ -790,6 +938,8 @@ bool DMMototHardwareInterface::send_can_frame(uint32_t can_id, const uint8_t* da
     return send_usb_can_frame(can_id, data, len);
   }
 
+  if (can_type_ == SLCAN) return slcan_.send(can_id, data, len);
+
   // SocketCAN发送
   struct can_frame frame;
   frame.can_id = can_id;
@@ -815,6 +965,8 @@ bool DMMototHardwareInterface::receive_can_frame(struct can_frame& frame)
     return receive_usb_can_frame(frame);
   }
 
+  if (can_type_ == SLCAN) return slcan_.receive(frame);
+
   // SocketCAN接收
   ssize_t nbytes = ::read(can_socket_, &frame, sizeof(frame));
   // RCLCPP_INFO(rclcpp::get_logger("DMMototHardwareInterface"),
@@ -825,10 +977,51 @@ bool DMMototHardwareInterface::receive_can_frame(struct can_frame& frame)
   return nbytes == sizeof(frame);
 }
 
-void DMMototHardwareInterface::enable_motor(uint32_t can_id)
+bool DMMototHardwareInterface::request_status(uint32_t id)
+{
+  const uint8_t query[8] = {static_cast<uint8_t>(id), 0, 0xCC, 0, 0, 0, 0, 0};
+  return send_can_frame(0x7FF, query, sizeof(query));
+}
+
+bool DMMototHardwareInterface::confirm_state(DamiaoMotor & motor, bool enabled)
+{
+  using namespace std::chrono;
+  const auto deadline = steady_clock::now() + milliseconds(enabled ? 150 : 500);
+  if (!request_status(motor.can_id)) return false;
+  can_frame frame;
+  while (!slcan_.failed() && steady_clock::now() < deadline) {
+    if (!receive_can_frame(frame)) {
+      std::this_thread::sleep_for(microseconds(500));
+      continue;
+    }
+    if (!parse_motor_feedback(frame, motor)) continue;
+    if (motor.status == (enabled ? 1 : 0)) return true;
+    if (!enabled || motor.status > 1) break;
+  }
+  RCLCPP_ERROR(get_logger(), "No matching %s feedback from motor %u (last status %u)",
+               enabled ? "enabled" : "disabled", motor.can_id, motor.status);
+  return false;
+}
+
+void DMMototHardwareInterface::stop_slcan(bool close_port)
+{
+  slcan_active_ = false;
+  bool disabled = false;
+  for (auto & motor : motors_) {
+    if (motor.enable_requested) {
+      disable_motor(motor.can_id);
+      motor.enable_requested = false;
+      disabled = true;
+    }
+  }
+  if (disabled) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  if (close_port) slcan_.close_port();
+}
+
+bool DMMototHardwareInterface::enable_motor(uint32_t can_id)
 {
   uint8_t enable_cmd[8] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFC};
-  send_can_frame(can_id, enable_cmd, 8);
+  return send_can_frame(can_id, enable_cmd, 8);
 }
 
 void DMMototHardwareInterface::disable_motor(uint32_t can_id)
@@ -843,8 +1036,10 @@ bool DMMototHardwareInterface::reset_motor(uint32_t can_id)
   return send_can_frame(can_id, reset_cmd, 8);
 }
 
-void DMMototHardwareInterface::send_mit_command(const DamiaoMotor& motor)
+bool DMMototHardwareInterface::send_mit_command(const DamiaoMotor& motor)
 {
+  if (!std::isfinite(motor.cmd_position) || !std::isfinite(motor.cmd_velocity) ||
+      !std::isfinite(motor.cmd_effort) || !std::isfinite(motor.kp) || !std::isfinite(motor.kd)) return false;
   uint8_t data[8] = {0};
   
   const auto &limit_param_cmd = motor.limit_param;
@@ -868,14 +1063,17 @@ void DMMototHardwareInterface::send_mit_command(const DamiaoMotor& motor)
   data[6] = ((kd & 0xF) << 4) | (t_ff >> 8);
   data[7] = t_ff & 0xFF;
   
-  send_can_frame(motor.can_id, data, 8);
+  return send_can_frame(motor.can_id, data, 8);
 }
 
 bool DMMototHardwareInterface::parse_motor_feedback(const struct can_frame& frame, DamiaoMotor& motor)
 {
   if (frame.can_dlc < 6) return false;
+  if (can_type_ == SLCAN && (frame.can_id != master_id_ || frame.can_dlc != 8)) return false;
   const uint32_t slave_id = static_cast<uint32_t>(frame.data[0] & 0x0F); // 第1个字节低四位为发出此消息的从站ID
   if (slave_id != motor.can_id) return false;
+  motor.status = frame.data[0] >> 4;
+  motor.last_feedback = std::chrono::steady_clock::now();
   
   // 解析位置、速度、力矩反馈
   uint16_t pos_int = (frame.data[1] << 8) | frame.data[2];

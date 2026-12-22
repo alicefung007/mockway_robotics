@@ -5,14 +5,24 @@ from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 
 
+CAN_DEFAULTS = {
+    "can_type": "usb_can",
+    "can_interface": "/dev/ttyUSB0",
+    "serial_baudrate": "auto",
+    "can_bitrate": "1000000",
+    "master_id": "0",
+    "slcan_enable_motors": "false",
+}
+
+
 def launch_setup(context, *args, **kwargs):
-    use_mock_hardware = LaunchConfiguration("use_mock_hardware").perform(context)
+    mappings = {key: LaunchConfiguration(key).perform(context) for key in (*CAN_DEFAULTS, "use_mock_hardware")}
 
     moveit_config = (
         MoveItConfigsBuilder("mockway_description", package_name="moveit_mockway_config")
         .robot_description(
             file_path="config/mockway_description.urdf.xacro",
-            mappings={"use_mock_hardware": use_mock_hardware},
+            mappings=mappings,
         )
         .to_moveit_configs()
     )
@@ -39,6 +49,7 @@ def generate_launch_description():
                 default_value="false",
                 description="使用 mock_components/GenericSystem 替代真实硬件（dmmotor_hardware_interface/DMMototHardwareInterface）",
             ),
+            *[DeclareLaunchArgument(key, default_value=value) for key, value in CAN_DEFAULTS.items()],
             OpaqueFunction(function=launch_setup),
         ]
     )

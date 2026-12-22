@@ -19,6 +19,7 @@ add_library(
   SHARED
   src/dmmotor_hardware_interface.cpp
 )
+target_compile_features(${PROJECT_NAME} PRIVATE cxx_std_17)
 ament_target_dependencies(
   ${PROJECT_NAME}
   ${THIS_PACKAGE_INCLUDE_DEPENDS}

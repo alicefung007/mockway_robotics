@@ -12,11 +12,12 @@
                 <xacro:unless value="${use_mock_hardware}">
                     <!-- DM Motor Hardware Interface for real hardware -->
                     <plugin>dmmotor_hardware_interface/DMMototHardwareInterface</plugin>
-                    <!-- CAN interface configuration -->
-                    <!-- <param name="can_interface">can0</param> -->
-                    <param name="can_type">usb_can</param>
-                    <param name="can_interface">/dev/ttyUSB0</param>
-                    <param name="serial_baudrate">921600</param>
+                    <param name="can_type">$(arg can_type)</param>
+                    <param name="can_interface">$(arg can_interface)</param>
+                    <param name="serial_baudrate">$(arg serial_baudrate)</param>
+                    <param name="can_bitrate">$(arg can_bitrate)</param>
+                    <param name="master_id">$(arg master_id)</param>
+                    <param name="slcan_enable_motors">$(arg slcan_enable_motors)</param>
                 </xacro:unless>
             </hardware>
             <!-- Joint 1: DM-J4310-2EC -->

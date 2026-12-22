@@ -6,7 +6,7 @@
 
 """
 达妙电机 DM-J4310-2EC 驱动程序
-通过维特USB-CAN适配器进行CAN通信
+通过维特 USB-CAN 或 CANable SLCAN 适配器进行 CAN 通信
 
 支持功能:
 - MIT控制模式
@@ -41,6 +41,7 @@ class MotorMode(IntEnum):
 
 class MotorError(IntEnum):
     """电机错误类型"""
+    UNKNOWN = -1
     NONE = 0
     ENABLED = 0x1          # 使能状态（不是错误）
     OVERVOLTAGE = 0x8      # 过压
@@ -374,7 +375,7 @@ class DMMotor:
     CMD_SET_ZERO = bytes([0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFE])
     CMD_CLEAR_ERROR = bytes([0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFB])
 
-    def __init__(self, can_adapter: WitMotionUSBCAN, motor_id: int = 1, master_id: int = 0,
+    def __init__(self, can_adapter, motor_id: int = 1, master_id: int = 0,
                  motor_type: MotorType = MotorType.DM_J4310_2EC):
         """
         初始化电机
@@ -472,11 +473,8 @@ class DMMotor:
         # 解析使能状态和错误状态
         # ERR=1表示使能状态，ERR=0表示失能状态，ERR>=8表示错误
         is_enabled = (error_code == 0x1)
-        actual_error = MotorError.NONE
-
-        if error_code >= 0x8:
-            # 实际错误
-            actual_error = MotorError(error_code) if error_code in MotorError._value2member_map_ else MotorError.NONE
+        actual_error = (MotorError.NONE if error_code in (0, 1)
+                        else MotorError._value2member_map_.get(error_code, MotorError.UNKNOWN))
 
         # 更新状态
         with self._state_lock:
@@ -492,6 +490,10 @@ class DMMotor:
             # 更新内部使能状态标志
             self._enabled = is_enabled
     
+    def request_status(self) -> bool:
+        """请求达妙电机反馈，不使能、不清错、不改变零位。"""
+        return self.can.send_can_frame(0x7FF, struct.pack("<HB5x", self.motor_id, 0xCC))
+
     def enable(self) -> bool:
         """使能电机"""
         result = self.can.send_can_frame(self.motor_id, self.CMD_ENABLE)
@@ -557,6 +559,8 @@ class DMMotor:
         Returns:
             是否发送成功
         """
+        if not all(math.isfinite(v) for v in (p_des, v_des, kp, kd, t_ff)):
+            return False
         # 限幅
         p_des = max(-self.P_MAX, min(self.P_MAX, p_des))
         v_des = max(-self.V_MAX, min(self.V_MAX, v_des))

@@ -1,12 +1,14 @@
 # 达妙电机 DM-J4310-2EC 图形控制界面
 
+> **macOS 与 CANable 2.0-FD** 请先看 [USB 检测、单电机与六轴反馈步骤](CANable-macOS.md)。
+
 ## 简介
 
-这是一个用于控制达妙电机 DM-J4310-2EC 的图形化控制界面，通过维特 USB-CAN 适配器进行 CAN 通信。
+这是一个用于控制达妙电机 DM-J4310-2EC 的图形化控制界面，支持维特 USB-CAN 和 CANable SLCAN 适配器。
 
 ## 功能特性
 
-- 通过串口连接维特 USB-CAN 适配器
+- 通过串口连接维特 USB-CAN 或 CANable SLCAN 适配器
 - **支持多种电机型号**（DM-J4310-2EC、DM4340）
 - 支持 MIT 控制模式
 - 支持梯形加减速运动控制
@@ -16,7 +18,7 @@
 ## 系统要求
 
 - Python 3.7+
-- 维特 USB-CAN 适配器
+- 维特 USB-CAN 或 CANable SLCAN 适配器
 - 达妙电机（支持以下型号）：
   - DM-J4310-2EC（最大扭矩 10 Nm，最大速度 30 rad/s）
   - DM4340（最大扭矩 28 Nm，最大速度 10 rad/s）

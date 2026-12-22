@@ -45,6 +45,14 @@ def generate_launch_description():
         default_value="false",
         description="使用 mock_components/GenericSystem 替代真实硬件（dmmotor_hardware_interface/DMMototHardwareInterface）",
     )
+    can_defaults = {
+        "can_type": "usb_can",
+        "can_interface": "/dev/ttyUSB0",
+        "serial_baudrate": "auto",
+        "can_bitrate": "1000000",
+        "master_id": "0",
+        "slcan_enable_motors": "false",
+    }
     use_lua_arg = DeclareLaunchArgument(
         "with_lua", default_value="true", description="是否启动 lua_moveit_node（HTTP Lua 脚本执行节点）"
     )
@@ -59,7 +67,7 @@ def generate_launch_description():
     # --- MoveIt Config ---
     moveit_config = (
         MoveItConfigsBuilder("mockway_description", package_name="moveit_mockway_config")
-        .robot_description(mappings={"use_mock_hardware": LaunchConfiguration("use_mock_hardware")})
+        .robot_description(mappings={k: LaunchConfiguration(k) for k in (*can_defaults, "use_mock_hardware")})
         .to_moveit_configs()
     )
 
@@ -183,6 +191,7 @@ def generate_launch_description():
     return launch.LaunchDescription(
         [
             use_mock_hardware_arg,
+            *[DeclareLaunchArgument(k, default_value=v) for k, v in can_defaults.items()],
             use_lua_arg,
             use_rviz_arg,
             launch_as_standalone_node_arg,

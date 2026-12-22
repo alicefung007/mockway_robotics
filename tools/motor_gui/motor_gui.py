@@ -6,14 +6,16 @@
 
 """
 达妙电机 DM-J4310-2EC 图形控制界面
-通过维特USB-CAN适配器进行CAN通信
+支持维特 USB-CAN 和 CANable SLCAN
 """
 
 import tkinter as tk
 from tkinter import ttk, messagebox
+import sys
 import threading
 import time
 import serial.tools.list_ports
+from slcan_adapter import BITRATES, SlcanAdapter, usb_ports
 from dm_motor_driver import WitMotionUSBCAN, DMMotor, MotorType
 
 
@@ -30,6 +32,7 @@ class MotorControlGUI:
         self.motor = None
         self.connected = False
         self.enabled = False
+        self.slcan_lock = threading.Lock()
         self.update_running = False
 
         # 插补线程控制
@@ -58,7 +61,7 @@ class MotorControlGUI:
 
     def get_available_ports(self):
         """获取可用的串口列表"""
-        ports = serial.tools.list_ports.comports()
+        ports = usb_ports() if sys.platform == "darwin" else serial.tools.list_ports.comports()
         # 返回格式：COM口 - 设备描述
         port_list = []
         for port in ports:
@@ -107,7 +110,7 @@ class MotorControlGUI:
         connection_frame.grid(row=0, column=0, columnspan=2, padx=10, pady=5, sticky="ew")
 
         # 第一行：COM口选择和刷新按钮
-        ttk.Label(connection_frame, text="COM口:").grid(row=0, column=0, sticky="w")
+        ttk.Label(connection_frame, text="串口").grid(row=0, column=0, sticky="w")
         self.port_var = tk.StringVar()
         self.port_combo = ttk.Combobox(
             connection_frame,
@@ -123,7 +126,19 @@ class MotorControlGUI:
 
         # 波特率
         ttk.Label(connection_frame, text="串口波特率:").grid(row=0, column=3, sticky="w", padx=(20, 0))
-        self.baudrate_var = tk.StringVar(value="921600")
+        default_slcan = sys.platform == "darwin"
+        self.adapter_var = tk.StringVar(value="CANable SLCAN" if default_slcan else "维特 AT")
+        self.baudrate_var = tk.StringVar(value="115200" if default_slcan else "921600")
+        self.bitrate_var = tk.StringVar(value="1000000")
+        ttk.Label(connection_frame, text="适配器").grid(row=0, column=5, padx=(15, 0))
+        adapter_combo = ttk.Combobox(connection_frame, textvariable=self.adapter_var,
+                                     values=("CANable SLCAN", "维特 AT"), width=16, state="readonly")
+        adapter_combo.grid(row=0, column=6, padx=5)
+        adapter_combo.bind("<<ComboboxSelected>>", lambda _:
+                           self.baudrate_var.set("115200" if self.adapter_var.get() == "CANable SLCAN" else "921600"))
+        ttk.Label(connection_frame, text="CAN bit/s").grid(row=1, column=5, padx=(15, 0))
+        ttk.Combobox(connection_frame, textvariable=self.bitrate_var, values=list(BITRATES),
+                     width=16, state="readonly").grid(row=1, column=6, padx=5)
         ttk.Entry(connection_frame, textvariable=self.baudrate_var, width=10).grid(row=0, column=4, padx=5)
 
         # 初始化串口列表
@@ -150,7 +165,7 @@ class MotorControlGUI:
 
         # 电机ID和Master ID
         ttk.Label(param_frame, text="电机ID:").grid(row=0, column=0, sticky="w")
-        self.motor_id_var = tk.StringVar(value="2")
+        self.motor_id_var = tk.StringVar(value="1" if default_slcan else "2")
         ttk.Entry(param_frame, textvariable=self.motor_id_var, width=10).grid(row=0, column=1, padx=5, sticky="w")
 
         ttk.Label(param_frame, text="Master ID:").grid(row=0, column=2, sticky="w", padx=(20, 0))
@@ -449,10 +464,16 @@ class MotorControlGUI:
                     motor_type = MotorType.DM_J4310_2EC  # 默认值
 
                 # 创建CAN适配器
-                self.can_adapter = WitMotionUSBCAN(
+                if not port:
+                    raise ValueError("请插入 USB 转 CAN 工具并刷新串口列表")
+                slcan = self.adapter_var.get() == "CANable SLCAN"
+                if slcan and not (1 <= motor_id <= 15 and 0 <= master_id < 0x7FF and motor_id != master_id):
+                    raise ValueError("电机 ID 限 1–15，Master ID 限 0–2046，两个 ID 不能相同")
+                adapter = SlcanAdapter if slcan else WitMotionUSBCAN
+                self.can_adapter = adapter(
                     port=port,
                     baudrate=baudrate,
-                    can_baudrate=1000000
+                    can_baudrate=int(self.bitrate_var.get())
                 )
 
                 if not self.can_adapter.open():
@@ -470,8 +491,11 @@ class MotorControlGUI:
                 # 等待100ms让通信稳定
                 time.sleep(0.1)
 
-                # 发送清除错误命令
-                self.motor.clear_error()
+                if slcan:
+                    if not self.motor.request_status():
+                        raise IOError(self.can_adapter.error or "发送状态请求失败")
+                else:
+                    self.motor.clear_error()
                 self.status_label.config(text="状态: 等待电机反馈...", foreground="orange")
 
                 # 等待接收到至少一次反馈帧
@@ -491,7 +515,9 @@ class MotorControlGUI:
                         break
 
                 if not received_feedback:
-                    messagebox.showerror("错误", "未能接收到电机反馈数据，请检查连接和电机ID配置")
+                    self.status_label.config(text="状态: 未连接", foreground="gray")
+                    messagebox.showerror("错误", getattr(self.can_adapter, "error", None) or
+                                         "未收到电机反馈，请检查电源、波特率、电机 ID、Master ID 和固件查询支持")
                     self.can_adapter.close()
                     self.can_adapter = None
                     self.motor = None
@@ -507,7 +533,7 @@ class MotorControlGUI:
                 self.clear_error_btn.config(state="normal")
 
                 # 禁用配置修改
-                config_vars = [self.port_var, self.baudrate_var, self.motor_id_var, self.master_id_var, self.motor_type_var]
+                config_vars = [self.adapter_var, self.bitrate_var, self.port_var, self.baudrate_var, self.motor_id_var, self.master_id_var, self.motor_type_var]
                 for widget_var in config_vars:
                     for entry in self.root.winfo_children():
                         self._disable_entry_recursive(entry, widget_var)
@@ -577,7 +603,7 @@ class MotorControlGUI:
             self.torque_scale.set(0.0)
 
             # 恢复配置修改
-            config_vars = [self.port_var, self.baudrate_var, self.motor_id_var, self.master_id_var, self.motor_type_var]
+            config_vars = [self.adapter_var, self.bitrate_var, self.port_var, self.baudrate_var, self.motor_id_var, self.master_id_var, self.motor_type_var]
             for widget_var in config_vars:
                 for entry in self.root.winfo_children():
                     self._enable_entry_recursive(entry, widget_var)
@@ -597,9 +623,7 @@ class MotorControlGUI:
     def _enable_entry_recursive(self, widget, var):
         """递归启用输入框和下拉框"""
         if isinstance(widget, ttk.Entry) and widget.cget("textvariable") == str(var):
-            widget.config(state="normal")
-        elif isinstance(widget, ttk.Combobox) and widget.cget("textvariable") == str(var):
-            widget.config(state="readonly")
+            widget.config(state="readonly" if isinstance(widget, ttk.Combobox) else "normal")
         for child in widget.winfo_children():
             self._enable_entry_recursive(child, var)
 
@@ -609,8 +633,12 @@ class MotorControlGUI:
             return
 
         if not self.enabled:
-            # 使能前，用反馈位置更新命令位置
             state = self.motor.get_state()
+            if isinstance(self.can_adapter, SlcanAdapter):
+                if (state.enabled or state.error.value or self.can_adapter.error or
+                        not 0 <= time.time() - state.timestamp < 0.5):
+                    messagebox.showerror("无法使能", "仅在最近 0.5 秒内收到已失能、无故障反馈时允许使能。")
+                    return
             with self.control_lock:
                 self.current_cmd_position = state.position
                 self.current_cmd_velocity = 0.0
@@ -623,7 +651,18 @@ class MotorControlGUI:
 
             print(f"使能命令已发送")
 
-            # 直接设置为使能状态，不等待反馈
+            if isinstance(self.can_adapter, SlcanAdapter):
+                deadline = time.monotonic() + 0.3
+                while time.monotonic() < deadline:
+                    feedback = self.motor.get_state()
+                    if feedback.timestamp > state.timestamp and feedback.enabled:
+                        self.current_cmd_position = feedback.position
+                        break
+                    time.sleep(0.005)
+                else:
+                    self.motor.disable()
+                    messagebox.showerror("使能未确认", "未收到使能反馈，已尝试失能，请检查电机。")
+                    return
             self.enabled = True
             self.enable_btn.config(text="失能电机")
             self.status_label.config(text="状态: 已使能", foreground="blue")
@@ -646,7 +685,8 @@ class MotorControlGUI:
             if self.motor:
                 self.torque_scale.config(from_=-self.motor.T_MAX, to=self.motor.T_MAX)
 
-            messagebox.showinfo("成功", f"电机已使能\n当前位置: {state.position:.3f} rad")
+            if not isinstance(self.can_adapter, SlcanAdapter):
+                messagebox.showinfo("成功", f"电机已使能\n当前位置: {state.position:.3f} rad")
         else:
             # 失能
             # 停止运动
@@ -657,12 +697,9 @@ class MotorControlGUI:
                 self.torque_control_active = False
                 self.target_torque = 0.0
 
-            self.motor.disable()
-
-            print(f"失能命令已发送")
-
-            # 直接设置为失能状态，不等待反馈
-            self.enabled = False
+            with self.slcan_lock:
+                self.enabled = False
+                self.motor.disable()
             self.enable_btn.config(text="使能电机")
             self.status_label.config(text="状态: 已连接", foreground="green")
 
@@ -904,6 +941,17 @@ class MotorControlGUI:
 
         messagebox.showinfo("提示", "力矩控制已停止")
 
+    def _slcan_failed(self, adapter):
+        if self.connected and self.can_adapter is adapter:
+            self.interpolation_running = False
+            self.motion_active = False
+            self.torque_control_active = False
+            for button in (self.enable_btn, self.move_pos_btn, self.move_neg_btn, self.start_torque_btn,
+                           self.stop_torque_btn, self.set_zero_btn, self.clear_error_btn,
+                           self.save_position_btn, self.goto_saved_btn):
+                button.config(state="disabled")
+            self.status_label.config(text="反馈异常，已停止控制。请确认电机安全并断开重连", foreground="red")
+
     def _interpolation_loop(self):
         """插补线程 - 持续发送MIT控制帧"""
         # 控制参数
@@ -912,8 +960,19 @@ class MotorControlGUI:
 
         print("插补线程已启动")
 
+        slcan = isinstance(self.can_adapter, SlcanAdapter)
+        next_query = 0.0
         while self.interpolation_running:
             start_time = time.time()
+            if slcan and not self.enabled:
+                # Only request feedback until the operator explicitly enables the motor.
+                if time.monotonic() >= next_query:
+                    if not self.motor.request_status():
+                        self.root.after(0, self._slcan_failed, self.can_adapter)
+                        return
+                    next_query = time.monotonic() + 0.2
+                time.sleep(dt)
+                continue
 
             try:
                 # 获取控制参数
@@ -1032,7 +1091,22 @@ class MotorControlGUI:
             # 发送MIT控制命令
             # 力矩控制模式：kp=0, kd=0, 使用 t_ff
             # 位置控制模式：使用 kp, kd, t_ff=0
-            if torque_control_active and enabled:
+            if slcan:
+                with self.slcan_lock:
+                    if not self.enabled or not self.interpolation_running:
+                        continue
+                    state = self.motor.get_state()
+                    fresh = state.enabled and 0 <= time.time() - state.timestamp < 0.25
+                    command = ((state.position, 0.0, 0.0, 0.0, target_torque) if torque_control_active
+                               else (new_cmd_pos, new_cmd_vel, kp, kd, 0.0))
+                    failed = not fresh or not self.motor.control_mit(*command)
+                    if failed:
+                        self.enabled = False
+                        self.motor.disable()
+                if failed:
+                    self.root.after(0, self._slcan_failed, self.can_adapter)
+                    return
+            elif torque_control_active and enabled:
                 # 纯力矩控制模式
                 state = self.motor.get_state()
                 self.motor.control_mit(
@@ -1068,7 +1142,7 @@ class MotorControlGUI:
                     state = self.motor.get_state()
 
                     # 检查使能状态是否与界面状态不一致（可能被外部改变）
-                    if state.enabled != self.enabled and state.timestamp > 0:
+                    if not isinstance(self.can_adapter, SlcanAdapter) and state.enabled != self.enabled and state.timestamp > 0:
                         # 使能状态发生变化，同步界面
                         self.enabled = state.enabled
                         if self.enabled:
@@ -1114,7 +1188,9 @@ class MotorControlGUI:
                         self.error_label.config(text=f"{state.error.name}", foreground="red")
 
                     # 更新使能状态反馈
-                    if state.enabled:
+                    if isinstance(self.can_adapter, SlcanAdapter) and time.time() - state.timestamp > 0.6:
+                        self.enabled_feedback_label.config(text="反馈超时", foreground="red")
+                    elif state.enabled:
                         self.enabled_feedback_label.config(text="已使能", foreground="blue")
                     else:
                         self.enabled_feedback_label.config(text="未使能", foreground="gray")
