@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#101317">
+  <title>Mockway · 机械臂控制台</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/style.css">
+  <script type="importmap">{"imports":{"three":"/three.module.min.js"}}</script>
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <svg viewBox="0 0 40 34" aria-hidden="true"><path fill="currentColor" d="M1 29 11 5h7l5 12-4 9-5-12-6 15zm18 0L29 5h7L26 29zm10 0 4-9 4 9z"/></svg>
+      Mockway
+    </div>
+    <h1>机械臂控制台</h1>
+    <div class="spacer"></div>
+    <div id="mode" class="status"><i></i><span>启动中</span></div>
+    <button id="connect"><svg data-icon="plug"></svg><span>连接 SLCAN</span></button>
+    <button class="danger" id="stop" title="停止点动并请求失能"><svg data-icon="stop"></svg>停止<kbd>Esc</kbd></button>
+  </header>
+
+  <main>
+    <section id="view" class="panel">
+      <div id="scene"></div>
+      <h2><svg data-icon="box"></svg>三维视图</h2>
+      <nav class="toolbar">
+        <button id="tags" title="关节标注" aria-label="关节标注" aria-pressed="true"><svg data-icon="tag"></svg></button>
+        <button id="grid" title="地面网格" aria-label="地面网格" aria-pressed="true"><svg data-icon="grid"></svg></button>
+        <button id="center" title="适配当前姿态" aria-label="适配当前姿态"><svg data-icon="center"></svg></button>
+        <button id="expand" title="展开或还原视图" aria-label="展开或还原视图"><svg data-icon="expand"></svg></button>
+      </nav>
+      <div id="loading">载入三维模型…</div>
+      <div id="position">末端位置 <span>X</span><b>—</b><span>Y</span><b>—</b><span>Z</span><b>—</b> mm</div>
+    </section>
+
+    <section id="controls" class="panel">
+      <div class="heading">
+        <h2><svg data-icon="sliders"></svg>关节控制</h2>
+        <button class="subtle" id="reset"><svg data-icon="reset"></svg>重置姿态</button>
+        <button class="primary" id="enable" hidden><svg data-icon="power"></svg>使能</button>
+      </div>
+      <div id="speed"><span>点动速度</span><div role="group" aria-label="点动速度"></div></div>
+      <div id="axes"></div>
+      <div class="hint"><svg data-icon="info"></svg><span id="hint">按住 − / + 点动，或拖动滑杆调整仿真姿态</span></div>
+    </section>
+
+    <section id="data" class="panel">
+      <div class="heading">
+        <h2><svg data-icon="activity"></svg>实时反馈</h2>
+        <span id="source"></span>
+        <button id="export" class="subtle" title="导出当前六轴 CSV"><svg data-icon="download"></svg>导出数据</button>
+      </div>
+      <div class="scroll">
+        <table>
+          <thead><tr>
+            <th>关节</th><th>角度 <small>°</small></th><th>速度 <small>°/s</small></th>
+            <th><span id="torque">重力矩</span> <small>N·m</small></th>
+            <th id="extra">关节限位 <small>°</small></th><th>状态</th>
+          </tr></thead>
+          <tbody></tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+  <div id="notice" role="alert" hidden><span></span><button aria-label="关闭提示">×</button></div>
+
+  <dialog id="connection">
+    <form>
+      <div class="heading"><h2><svg data-icon="plug"></svg>SLCAN 连接</h2><button class="close" type="button" aria-label="关闭">×</button></div>
+      <p>选择 CANable 适配器。连接后仅读取六轴状态，不会使能电机。</p>
+      <label for="port">USB 串口</label>
+      <div class="field"><select id="port"></select><button id="refresh" type="button" aria-label="刷新串口"><svg data-icon="reset"></svg>刷新</button></div>
+      <label for="bitrate">CAN 速率</label>
+      <select id="bitrate">
+        <option value="1000000">1 Mbps</option><option value="500000">500 kbps</option>
+        <option value="250000">250 kbps</option><option value="125000">125 kbps</option>
+      </select>
+      <p class="info">使用经典 CAN 标准帧。请先退出占用该串口的电机调试或重力补偿程序。</p>
+      <footer><button class="close" type="button">取消</button><button id="open" class="primary" disabled>连接并读取</button></footer>
+    </form>
+  </dialog>
+  <dialog id="confirm">
+    <form>
+      <div class="heading"><h2><svg data-icon="power"></svg>确认使能实机</h2></div>
+      <p id="device"></p>
+      <p>使能后将以当前姿态为目标，发送 MIT 位置控制和重力补偿指令。J6 保持只读。J5 正向行程尚未复核，请注意线束。</p>
+      <p class="warn">松开点动键会保持目标。按停止、切换窗口或心跳超时会尝试失能，机械臂可能下坠。网页停止不能替代硬件急停。</p>
+      <label class="check"><input id="verified" type="checkbox" required>已核对本机标定、方向和驱动器超时保护，已支撑机械臂、清空工作区并备好硬件急停。</label>
+      <footer><button class="close" type="button">取消</button><button class="primary" type="submit">使能并保持</button></footer>
+    </form>
+  </dialog>
+</body>
+</html>

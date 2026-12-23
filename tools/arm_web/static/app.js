@@ -1,0 +1,359 @@
+const $ = id => document.getElementById(id)
+const icons = {
+  plug:'M9 3v5m6-5v5M5 8h14M7 8v5a5 5 0 0 0 10 0V8m-5 10v4',
+  stop:'M7 2h10l5 5v10l-5 5H7l-5-5V7z M9 9h6v6H9z',
+  box:'m12 2 9 5v10l-9 5-9-5V7z M3 7l9 5 9-5m-9 5v10M7.5 4.5l9 5',
+  tag:'M3 3h9l10 10-9 9L3 12z M8 7a1 1 0 1 0 0 2 1 1 0 0 0 0-2',
+  grid:'M3 3h18v18H3zM9 3v18m6-18v18M3 9h18M3 15h18',
+  center:'M8 3H3v5m13-5h5v5M3 16v5h5m8 0h5v-5M16 12a4 4 0 1 1-8 0 4 4 0 0 1 8 0',
+  expand:'M4 10V4h6m4 0h6v6M4 14v6h6m4 0h6v-6',
+  sliders:'M3 6h4m4 0h10M3 12h11m4 0h3M3 18h6m4 0h8M7 4h4v4H7zm7 6h4v4h-4zm-5 6h4v4H9z',
+  reset:'M3 4v6h6M3 10a9 9 0 1 1 2 8',
+  power:'M12 2v10M7 5a9 9 0 1 0 10 0',
+  info:'M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0M12 11v5m0-9v.5',
+  activity:'M2 12h5l3-9 4 18 3-9h5',
+  download:'M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5',
+  plus:'M5 12h14M12 5v14', minus:'M5 12h14'
+}
+const names = ['基座旋转','肩关节','肘关节','腕关节 1','腕关节 2','末端旋转']
+const client = crypto.randomUUID()
+let state, draw, selected = -1, speed = 15, sequence = 0, held, dragging
+let busy = false, online = false, noticeTimer, lastFault = '', resync = false
+let rendered = ''
+
+function notice(text, persistent = false) {
+  clearTimeout(noticeTimer)
+  $('notice').hidden = !text
+  $('notice').firstElementChild.textContent = text
+  if (!persistent) noticeTimer = setTimeout(() => $('notice').hidden = true, 4200)
+}
+$('notice').lastElementChild.onclick = () => notice('')
+
+function select(i) {
+  selected = i
+  axes.forEach((a, n) => {
+    a.row.classList.toggle('selected', i === n)
+    a.telemetry.classList.toggle('selected', i === n)
+  })
+  if (state) draw?.(state, selected)
+}
+
+function release(send = true) {
+  if (!held) return
+  held.button.classList.remove('pressed')
+  held = null
+  if (send) post('hold')
+}
+
+const axes = names.map((name, i) => {
+  const row = document.createElement('div')
+  row.className = 'axis'
+  row.innerHTML = `<label for="a${i}"><strong>J${i+1}</strong>${name}<em hidden>只读</em><output>—</output></label>
+    <div class="track">
+      <button disabled aria-label="J${i+1} 负向点动"><svg data-icon="minus"></svg></button>
+      <input disabled type="range" step="any" id="a${i}" aria-label="J${i+1} 仿真角度">
+      <button disabled aria-label="J${i+1} 正向点动"><svg data-icon="plus"></svg></button>
+    </div>`
+  $('axes').append(row)
+  const input = row.querySelector('input')
+  const buttons = [...row.querySelectorAll('button')]
+  const telemetry = document.querySelector('tbody').insertRow()
+  for (let n = 0; n < 6; n++) telemetry.insertCell()
+  telemetry.cells[0].textContent = 'J' + (i+1)
+  telemetry.onclick = () => select(i)
+  row.onpointerdown = () => select(i)
+  input.onpointerdown = () => { dragging = i }
+  input.oninput = () => {
+    if (state?.mode !== 'sim') return
+    paintAngle(i, Number(input.value))
+    post('pose', {axis:i, value:Number(input.value)})
+  }
+  buttons.forEach((button, j) => {
+    function start() {
+      if (button.disabled || held || !online) return
+      select(i)
+      held = {button, axis:i, value:(j ? 1 : -1) * speed}
+      button.classList.add('pressed')
+      pulse()
+    }
+    button.onpointerdown = e => {
+      if (e.button !== 0 || !e.isPrimary) return
+      e.preventDefault()
+      button.setPointerCapture(e.pointerId)
+      start()
+    }
+    button.oncontextmenu = e => e.preventDefault()
+    button.onlostpointercapture = () => { if (held?.button === button) release() }
+    button.onkeydown = e => {
+      if ([' ', 'Enter'].includes(e.key)) {
+        e.preventDefault()
+        if (!e.repeat) start()
+      }
+    }
+    button.onkeyup = button.onblur = () => { if (held?.button === button) release() }
+  })
+  return {row, telemetry, input, buttons, output:row.querySelector('output'), readonly:row.querySelector('em')}
+})
+for (const el of document.querySelectorAll('[data-icon]')) {
+  el.setAttribute('viewBox', '0 0 24 24')
+  el.innerHTML = '<path d="' + icons[el.dataset.icon] + '"/>'
+}
+
+function setSpeed(sim) {
+  const panel = $('speed').lastElementChild
+  panel.replaceChildren()
+  speed = sim ? 15 : 1
+  for (const value of sim ? [5, 15, 30] : [1, 3, 5]) {
+    const button = document.createElement('button')
+    button.textContent = value + '°/s'
+    button.setAttribute('aria-pressed', speed === value)
+    button.onclick = () => {
+      speed = value
+      for (const b of panel.children) b.setAttribute('aria-pressed', b === button)
+    }
+    panel.append(button)
+  }
+}
+
+function number(value, digits = 2) {
+  return Math.abs(value) < .5 * 10 ** -digits ? (0).toFixed(digits) : value.toFixed(digits)
+}
+
+function paintAngle(i, value) {
+  const {input, output} = axes[i]
+  output.textContent = number(value, 1) + '°'
+  input.style.setProperty('--p', 100 * (input.value - input.min) / (input.max - input.min) + '%')
+}
+
+function render(s) {
+  if (state && s.at < state.at) return
+  if (!online) {
+    notice('')
+    for (const button of $('speed').querySelectorAll('button')) button.disabled = false
+  }
+  online = true
+  const sim = s.mode === 'sim', active = s.mode === 'active', canDrive = active && s.owned
+  if (state?.epoch !== s.epoch) {
+    release(false)
+    dragging = null
+    setSpeed(sim)
+    if (state) $('confirm').close()
+  }
+  state = s
+  // Always retain the current server timestamp, even when the arm is stationary.
+  const key = JSON.stringify([s.epoch, s.fault, s.fresh, s.angle, s.speed, s.torque, s.motors,
+    s.owned, busy, dragging, !!draw])
+  if (key === rendered) return
+  rendered = key
+  const mode = {sim:'仿真模式', monitor:'实机 · 只读', active:s.owned?'实机 · 已使能':'其他页面控制中', fault:'连接故障'}
+  $('mode').lastElementChild.textContent = mode[s.mode]
+  $('mode').className = 'status' + (active ? ' real' : !s.fresh ? ' error' : '')
+  $('connect').lastElementChild.textContent = sim ? '连接 SLCAN' : '断开连接'
+  $('connect').disabled = busy || active && !s.owned
+  $('enable').hidden = s.mode !== 'monitor'
+  $('enable').disabled = busy || !draw || !s.writable.some(Boolean) ||
+    s.motors.some((m,i) => m.enabled || m.error || s.writable[i] &&
+      (s.angle[i] < s.limits[i][0] || s.angle[i] > s.limits[i][1]))
+  $('reset').hidden = !sim
+  $('reset').disabled = busy
+  $('export').disabled = !s.fresh
+  $('source').textContent = sim ? '仿真数据' : s.fresh ? s.port + ' · ' + s.bitrate/1000 + ' kbps' : '反馈已失效'
+  $('torque').textContent = sim ? '重力矩' : '力矩'
+  $('extra').textContent = sim ? '关节限位 °' : 'MOS / 转子 °C'
+  $('hint').textContent = sim ? '按住 − / + 点动，或拖动滑杆调整仿真姿态' :
+    canDrive ? '松开保持目标，Esc 请求失能。请注意 J5 线束。' :
+    active ? '请在使能电机的页面操作。此处仍可请求停止。' :
+    !s.fresh ? '反馈已失效，请检查实机后断开连接。' :
+    '核对六轴反馈后再使能。所有电机须失能且无故障。'
+  if (lastFault !== s.fault) {
+    lastFault = s.fault
+    notice(s.fault, true)
+  }
+  $('position').querySelectorAll('b').forEach((b, i) => {
+    b.textContent = s.fresh ? number(s.transforms[6][12+i] * 1000, 1) : '—'
+  })
+  axes.forEach(({input, buttons, output, readonly, telemetry}, i) => {
+    const [lo, hi] = s.limits[i]
+    const m = s.motors[i]
+    input.disabled = !sim || busy
+    input.min = lo
+    input.max = hi
+    if (!s.fresh) output.textContent = '—'
+    else if (dragging !== i) {
+      input.value = s.angle[i]
+      paintAngle(i, s.angle[i])
+    }
+    readonly.hidden = s.writable[i]
+    for (const b of buttons) b.disabled = !(sim || canDrive) || !s.writable[i] || busy
+    const cells = telemetry.cells
+    const outside = s.angle[i] < lo || s.angle[i] > hi
+    cells[1].className = outside ? 'bad' : ''
+    cells[1].textContent = s.fresh ? number(s.angle[i]) : '—'
+    cells[2].textContent = s.fresh ? number(s.speed[i]) : '—'
+    cells[3].textContent = s.fresh ? number(s.torque[i]) : '—'
+    cells[4].textContent = sim ? number(lo,1) + ' ~ ' + number(hi,1) :
+      s.fresh ? m.mos + ' / ' + m.rotor : '—'
+    const label = !s.fresh ? '未知' : m?.error || (outside ? '越界' : sim ?
+      (Math.abs(s.speed[i]) > .01 ? '运动' : '静止') : m.enabled ? '已使能' : '已失能')
+    cells[5].className = m?.error || outside || !s.fresh ? 'bad' : ''
+    if (cells[5].textContent !== label) cells[5].replaceChildren(document.createElement('i'), label)
+  })
+  $('view').classList.toggle('stale', !s.fresh)
+  $('data').classList.remove('offline')
+  if (s.fresh) draw?.(s, selected)
+}
+
+function send(op, args = {}, keepalive = false) {
+  const body = JSON.stringify({client, op, seq:++sequence, at:state?.at, epoch:state?.epoch, ...args})
+  return fetch('/api/control', {method:'POST', body, headers:{'Content-Type':'application/json'},
+    keepalive, signal:AbortSignal.timeout(1500)})
+}
+
+async function post(op, args) {
+  try {
+    const response = await send(op, args)
+    const result = await response.json()
+    if (!response.ok) {
+      if (!state?.fault && (!['jog','hold'].includes(op) || held)) notice(result.error)
+      release(false)
+      resync = true
+      return
+    }
+    render(result)
+    if (op === 'stop' && !result.fault) {
+      notice(result.mode === 'sim' ? '仿真点动已停止' : '已停止本页面控制，请核对电机使能状态')
+    }
+  } catch (err) {
+    release(false)
+    resync = true
+    online = false
+    rendered = lastFault = ''
+    $('mode').className = 'status error'
+    $('mode').lastElementChild.textContent = '服务离线'
+    $('view').classList.add('stale')
+    $('data').classList.add('offline')
+    $('source').textContent = '数据已过期'
+    for (const el of document.querySelectorAll('#controls button,#controls input,#connect,#export')) el.disabled = true
+    notice('无法获取最新反馈，已停止发送点动。请检查 Python 服务与实机。', true)
+    console.error(err)
+  }
+}
+
+function pulse() {
+  if (resync) {
+    resync = false
+    return post('poll')
+  }
+  if (held) return post('jog', {axis:held.axis, value:held.value})
+  if (state?.mode === 'active' && state.owned && document.hasFocus() && !document.hidden) return post('hold')
+  return post('poll')
+}
+
+async function loop() {
+  if (!busy) await pulse()
+  setTimeout(loop, online ? 55 : 700)
+}
+
+async function action(op, args) {
+  if (busy) return
+  release(false)
+  busy = true
+  try { await post(op, args) }
+  finally {
+    busy = false
+    if (state && online) render(state)
+  }
+}
+
+function stop() {
+  release(false)
+  dragging = null
+  for (const d of document.querySelectorAll('dialog[open]')) d.close()
+  post('stop')
+}
+
+function leave() {
+  const active = held || state?.mode === 'active' && state.owned || busy
+  dragging = null
+  release(false)
+  if (active) send('stop', {}, true).catch(() => {})
+}
+
+window.addEventListener('blur', leave)
+window.addEventListener('pagehide', leave)
+document.addEventListener('visibilitychange', () => { if (document.hidden) leave() })
+for (const event of ['pointerup', 'pointercancel']) {
+  window.addEventListener(event, () => { dragging = null; release() })
+}
+window.addEventListener('keydown', e => {
+  if (e.key === 'Escape' && !e.repeat) {
+    $('view').classList.remove('expanded')
+    stop()
+  }
+})
+
+$('stop').onclick = stop
+$('reset').onclick = async () => {
+  await action('reset')
+  if (state?.mode === 'sim') {
+    select(-1)
+    $('center').click()
+  }
+}
+$('connect').onclick = () => {
+  if (state.mode !== 'sim') return action('disconnect')
+  $('connection').showModal()
+  refresh()
+}
+async function refresh() {
+  $('open').disabled = true
+  $('port').replaceChildren(new Option('正在查找串口…'))
+  try {
+    const list = await (await fetch('/api/ports')).json()
+    $('port').replaceChildren(...list.map(p => new Option(p.port + ' · ' + p.name, p.port)))
+    if (!list.length) $('port').append(new Option('未检测到 USB 串口，请连接后刷新'))
+    else $('open').disabled = false
+  } catch {
+    $('port').replaceChildren(new Option('获取串口失败，请刷新'))
+  }
+}
+$('refresh').onclick = refresh
+$('connection').onsubmit = e => {
+  e.preventDefault()
+  $('connection').close()
+  action('connect', {port:$('port').value, bitrate:Number($('bitrate').value)})
+}
+$('enable').onclick = () => {
+  $('verified').checked = false
+  $('device').textContent = state.port + ' · ' + state.writable.map((ok,i) => ok ? 'J'+(i+1) : '').filter(Boolean).join('、')
+  $('confirm').showModal()
+}
+$('confirm').onsubmit = e => {
+  e.preventDefault()
+  $('confirm').close()
+  action('enable', {confirmed:true})
+}
+for (const b of document.querySelectorAll('.close')) b.onclick = () => b.closest('dialog').close()
+$('export').onclick = () => {
+  const fields = ['mode,joint,position_deg,velocity_deg_s,' +
+    (state.mode === 'sim' ? 'gravity_Nm' : 'torque_Nm') + ',mos_C,rotor_C,enabled,error']
+  state.angle.forEach((a, i) => {
+    const m = state.motors[i]
+    fields.push([state.mode,'J'+(i+1),a,state.speed[i],state.torque[i],m?.mos,m?.rotor,m?.enabled,m?.error].join(','))
+  })
+  const a = document.createElement('a')
+  a.href = URL.createObjectURL(new Blob([fields.join('\r\n')], {type:'text/csv'}))
+  a.download = 'mockway-' + state.mode + '-' + Date.now() + '.csv'
+  a.click()
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000)
+}
+
+loop()
+import('./viewer.js').then(module => module.viewer(select)).then(update => {
+  draw = update
+  $('loading').hidden = true
+  if (state?.fresh) draw(state, selected)
+}).catch(err => {
+  console.error(err)
+  $('loading').textContent = '三维视图加载失败，请检查 WebGL 2 和本地 Three.js。'
+})

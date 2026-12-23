@@ -50,7 +50,9 @@ class SlcanMotorGroup:
                 # reply may still be in flight ahead of the disable reply.
                 if stopping and state.enabled:
                     continue
-                self._check_state(state, enabled_ids)
+                # A monitor reports enabled/fault status without taking ownership.
+                if enabled_ids is not None:
+                    self._check_state(state, enabled_ids)
                 del pending[motor]
             if stopping and now >= next_check:
                 # Query only missing acknowledgements. Never replay a control frame.
@@ -72,21 +74,28 @@ class SlcanMotorGroup:
             actual = "使能" if state.enabled else "失能"
             raise RuntimeError(f"电机 {state.motor_id} 使能状态不符，反馈为{actual}")
 
-    def _poll_preview_motor(self, motor, deadline):
+    def _poll_preview_motor(self, motor, deadline, enabled_ids):
         """Keep only one status request outstanding and share the sweep deadline."""
         pending = {motor: motor.get_state().timestamp}
         retry_at = min(time.monotonic() + self.PREVIEW_RETRY_AFTER, deadline)
         if not motor.request_status():
             raise OSError(self.adapter.error or f"电机 {motor.motor_id} 发送失败")
         try:
-            self._wait(pending, (), retry_at)
+            self._wait(pending, enabled_ids, retry_at)
         except TimeoutError:
             if time.monotonic() >= deadline:
                 raise
             print(f"\n只读试算：电机 {motor.motor_id} 反馈延迟，补查一次。")
             if not motor.request_status():
                 raise OSError(self.adapter.error or f"电机 {motor.motor_id} 补查失败")
-            self._wait(pending, (), deadline)
+            self._wait(pending, enabled_ids, deadline)
+
+    def observe(self):
+        """Query all drives without commanding them or suppressing fault feedback."""
+        if self.active:
+            raise RuntimeError("使能期间不能切换到只读轮询")
+        self._exchange(enabled_ids=None)
+        return [motor.get_state() for motor in self.motors]
 
     def _exchange(self, enabled_ids, send=None):
         start = time.monotonic()
@@ -95,8 +104,8 @@ class SlcanMotorGroup:
             self._check_bus()
             if time.monotonic() >= deadline:
                 raise TimeoutError("SLCAN 发送超时")
-            if not self.output_ids:
-                self._poll_preview_motor(motor, deadline)
+            if enabled_ids is None or not self.output_ids:
+                self._poll_preview_motor(motor, deadline, enabled_ids)
                 continue
             # All six drives share one feedback ID. Finish each exchange before
             # sending the next one, keeping a single deadline for the whole sweep.
