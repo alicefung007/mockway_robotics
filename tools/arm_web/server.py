@@ -109,6 +109,7 @@ def main():
         print(f"牧卫机械臂控制台  {url}   默认仿真，不连接串口。按 Ctrl+C 停止。", flush=True)
         try:
             server.arm.worker.start()
+            server.arm.listener.start()
             if args.open:
                 webbrowser.open(url)
             server.serve_forever()

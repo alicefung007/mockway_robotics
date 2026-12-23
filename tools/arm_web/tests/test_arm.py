@@ -12,6 +12,7 @@ import numpy as np
 HERE = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(HERE), str(HERE.parent / "motor_gui/tests")]
 from controller import Arm, Rejected, LEASE, JOG_TIMEOUT
+from joycon import Keys, TIMEOUT, decode
 from dm_motor_driver import DMMotor
 from slcan_adapter import decode_frame
 from test_slcan import FakeCanable
@@ -51,6 +52,125 @@ class ArmTests(unittest.TestCase):
         state = self.call("enable", confirmed=True)
         self.assertEqual(state["mode"], "active", state["fault"])
         self.assertEqual(self.bus.enabled, {1, 2, 3, 4, 5})
+
+    def pad(self, buttons=0, triggers=0, hat=8):
+        raw = bytes([0x3f, buttons, triggers, hat]) + b'\x00\x80' * 4
+        self.arm.pad.report(raw, time.monotonic())
+
+    def test_joycon_decoding(self):
+        self.assertEqual(decode(bytes.fromhex("3f0000080080008000800080")), Keys())
+        self.assertEqual(decode(bytes.fromhex("3f0181060080008000800080")),
+                         Keys("↑", left=True, zl=True, minus=True))
+        self.assertEqual(decode(bytes.fromhex("3000000000840008c000000000")),
+                         Keys("↑", right=True, zl=True))
+        self.assertIsNone(decode(b'\x3f\x00'))
+        self.assertIsNone(decode(bytes(13)))
+
+    def test_pad_requires_neutral_then_trigger_then_stick(self):
+        with self.assertRaises(Rejected):
+            self.call("pad_on", axis=0, value=5)
+        self.pad(triggers=128)
+        with self.assertRaises(Rejected):
+            self.call("pad_on", axis=0, value=5)
+        self.pad()
+        self.call("pad_on", axis=0, value=5)
+        self.pad(buttons=8)
+        self.pad(buttons=8)
+        self.pad(hat=6)
+        self.pad(triggers=128, hat=6)
+        self.arm.tick()
+        self.assertIsNone(self.arm.jog)
+        self.assertEqual(self.call("pad_beat")["pad"]["axis"], 1)
+        self.pad()
+        self.pad(triggers=128)
+        self.pad(triggers=128, hat=6)
+        before = self.arm.q.copy()
+        self.arm.last_tick -= .04
+        self.arm.tick()
+        self.assertEqual(np.flatnonzero(self.arm.q - before).tolist(), [1])
+        self.assertGreater(self.arm.q[1], before[1])
+        self.pad(triggers=128, hat=2)
+        self.arm.tick()
+        self.assertLess(self.arm.jog[1], 0)
+        self.pad(triggers=128)
+        self.arm.tick()
+        self.assertIsNone(self.arm.jog)
+        self.pad(hat=6)
+        self.arm.tick()
+        self.assertIsNone(self.arm.jog)
+
+    def test_pad_exclusive_and_lease(self):
+        self.pad()
+        self.call("pad_on", axis=4, value=15)
+        for op in ["jog", "pose", "hold", "connect", "reset"]:
+            with self.assertRaises(Rejected):
+                self.call(op, axis=1, value=1)
+        with self.assertRaises(Rejected):
+            self.call("pad_beat", client="other")
+        self.arm.last_input -= LEASE
+        self.arm.tick()
+        self.assertFalse(self.call("poll")["pad"]["active"])
+        self.assertIsNone(self.arm.jog)
+
+    def test_pad_disconnect_and_stale_reports_latch_stop(self):
+        self.pad()
+        self.call("pad_on", axis=0, value=5)
+        self.arm.pad.last -= TIMEOUT
+        self.pad()  # Even a reconnect before the next tick must cancel control.
+        self.arm.tick()
+        self.assertFalse(self.call("poll")["pad"]["active"])
+        self.call("pad_on", axis=0, value=5)
+        self.arm.pad.offline()
+        self.arm.tick()
+        self.assertFalse(self.call("poll")["pad"]["active"])
+        self.assertIsNone(self.arm.jog)
+
+    def test_pad_never_arms_and_minus_disables_only_owned_axes(self):
+        self.connect()
+        self.pad()
+        with self.assertRaises(Rejected):
+            self.call("pad_on", axis=0, value=1)
+        self.assertFalse(self.bus.enabled)
+        self.call("enable", confirmed=True)
+        self.pad()
+        for axis, value in [(5, 1), (4, 15), (-1, 1), (3, True)]:
+            with self.assertRaises(Rejected):
+                self.call("pad_on", axis=axis, value=value)
+        self.call("pad_on", axis=4, value=3)
+        self.pad(buttons=8)
+        self.pad()
+        self.pad(triggers=128)
+        self.pad(triggers=128, hat=6)
+        self.arm.last_tick -= .04
+        self.arm.tick()
+        self.assertEqual(self.arm.jog[0], 0)  # Skip J6, wrap to J1.
+        position = [f for mid, f in self.frames() if mid == 1][-1]
+        self.assertGreater(int.from_bytes(position[:2], "big"), 33584)
+        self.pad(triggers=1)
+        self.pad()
+        self.arm.tick()
+        self.assertFalse(self.bus.enabled)
+        self.assertEqual(self.arm.mode, "monitor")
+        self.assertNotIn(6, {mid for mid, _ in self.frames()})
+
+    def test_pad_loss_disables_and_explicit_exit_keeps_target(self):
+        self.enable()
+        self.pad()
+        self.call("pad_on", axis=0, value=1)
+        self.pad(triggers=128)
+        self.pad(triggers=128, hat=2)
+        self.arm.last_tick -= .04
+        self.arm.tick()
+        target = self.arm.target.copy()
+        self.call("pad_off")
+        self.assertIsNone(self.arm.jog)
+        np.testing.assert_array_equal(self.arm.target, target)
+        self.pad()
+        self.call("pad_on", axis=0, value=1)
+        self.arm.pad.last -= TIMEOUT
+        self.arm.tick()
+        self.assertFalse(self.bus.enabled)
+        self.assertEqual(self.arm.mode, "monitor")
 
     def test_startup_and_simulation(self):
         self.assertEqual(self.state["mode"], "sim")

@@ -1,5 +1,6 @@
 const $ = id => document.getElementById(id)
 const icons = {
+  joy:'M9 2h7a2 2 0 0 1 2 2v16a2 2 0 0 1-2 2H9a4 4 0 0 1-4-4V6a4 4 0 0 1 4-4z M14 8a2.5 2.5 0 1 1-5 0 2.5 2.5 0 0 1 5 0 M9 16h5m-2.5-2.5v5',
   plug:'M9 3v5m6-5v5M5 8h14M7 8v5a5 5 0 0 0 10 0V8m-5 10v4',
   stop:'M7 2h10l5 5v10l-5 5H7l-5-5V7z M9 9h6v6H9z',
   box:'m12 2 9 5v10l-9 5-9-5V7z M3 7l9 5 9-5m-9 5v10M7.5 4.5l9 5',
@@ -30,6 +31,7 @@ function notice(text, persistent = false) {
 $('notice').lastElementChild.onclick = () => notice('')
 
 function select(i) {
+  if (state?.pad?.active) i = state.pad.axis
   selected = i
   axes.forEach((a, n) => {
     a.row.classList.toggle('selected', i === n)
@@ -99,10 +101,10 @@ for (const el of document.querySelectorAll('[data-icon]')) {
   el.innerHTML = '<path d="' + icons[el.dataset.icon] + '"/>'
 }
 
-function setSpeed(sim) {
+function setSpeed(sim, current) {
   const panel = $('speed').lastElementChild
   panel.replaceChildren()
-  speed = sim ? 15 : 1
+  speed = current || (sim ? 15 : 1)
   for (const value of sim ? [5, 15, 30] : [1, 3, 5]) {
     const button = document.createElement('button')
     button.textContent = value + '°/s'
@@ -112,6 +114,26 @@ function setSpeed(sim) {
       for (const b of panel.children) b.setAttribute('aria-pressed', b === button)
     }
     panel.append(button)
+  }
+}
+
+function renderPad(pad, canDrive, owned) {
+  $('pad').hidden = !pad || pad.issue === '仅支持 macOS'
+  if (!pad) return
+  const button = $('padToggle')
+  $('pad').classList.toggle('ready', pad.ready)
+  button.textContent = pad.active ? '退出手柄' : '启用手柄'
+  button.setAttribute('aria-pressed', pad.active)
+  button.disabled = busy || !canDrive || (pad.active ? !owned : !pad.ready || !!pad.keys)
+  button.title = '竖握左手柄，摇杆在上。松开按键并回中后启用。'
+  $('padState').textContent = !pad.ready ? pad.issue : !pad.active ? pad.keys || '已连接' :
+    !owned ? '其他页面控制' : 'J' + (pad.axis + 1) + ' · ' + (pad.keys || '待命')
+  for (const b of $('speed').querySelectorAll('button')) b.disabled = busy || pad.active
+  if (pad.active) {
+    select(pad.axis)
+    $('hint').textContent = !owned ? '其他页面正在用手柄控制，可按停止。' :
+      !pad.armed && pad.keys.includes('ZL') ? '请松开 ZL，摇杆回中后再按 ZL。' :
+      '← → 选轴 · 按住 ZL 再上下推摇杆 · − 停止'
   }
 }
 
@@ -136,26 +158,27 @@ function render(s) {
   if (state?.epoch !== s.epoch) {
     release(false)
     dragging = null
-    setSpeed(sim)
+    setSpeed(sim, s.pad?.speed)
     if (state) $('confirm').close()
   }
   state = s
   // Always retain the current server timestamp, even when the arm is stationary.
   const key = JSON.stringify([s.epoch, s.fault, s.fresh, s.angle, s.speed, s.torque, s.motors,
-    s.owned, busy, dragging, !!draw])
+    s.owned, s.pad, busy, dragging, !!draw])
   if (key === rendered) return
   rendered = key
   const mode = {sim:'仿真模式', monitor:'实机 · 只读', active:s.owned?'实机 · 已使能':'其他页面控制中', fault:'连接故障'}
   $('mode').lastElementChild.textContent = mode[s.mode]
   $('mode').className = 'status' + (active ? ' real' : !s.fresh ? ' error' : '')
   $('connect').lastElementChild.textContent = sim ? '连接 SLCAN' : '断开连接'
-  $('connect').disabled = busy || active && !s.owned
+  const padActive = !!s.pad?.active
+  $('connect').disabled = busy || padActive || active && !s.owned
   $('enable').hidden = s.mode !== 'monitor'
   $('enable').disabled = busy || !draw || !s.writable.some(Boolean) ||
     s.motors.some((m,i) => m.enabled || m.error || s.writable[i] &&
       (s.angle[i] < s.limits[i][0] || s.angle[i] > s.limits[i][1]))
   $('reset').hidden = !sim
-  $('reset').disabled = busy
+  $('reset').disabled = busy || padActive
   $('export').disabled = !s.fresh
   $('source').textContent = sim ? '仿真数据' : s.fresh ? s.port + ' · ' + s.bitrate/1000 + ' kbps' : '反馈已失效'
   $('torque').textContent = sim ? '重力矩' : '力矩'
@@ -165,6 +188,7 @@ function render(s) {
     active ? '请在使能电机的页面操作。此处仍可请求停止。' :
     !s.fresh ? '反馈已失效，请检查实机后断开连接。' :
     '核对六轴反馈后再使能。所有电机须失能且无故障。'
+  renderPad(s.pad, sim || canDrive, s.owned)
   if (lastFault !== s.fault) {
     lastFault = s.fault
     notice(s.fault, true)
@@ -175,7 +199,7 @@ function render(s) {
   axes.forEach(({input, buttons, output, readonly, telemetry}, i) => {
     const [lo, hi] = s.limits[i]
     const m = s.motors[i]
-    input.disabled = !sim || busy
+    input.disabled = !sim || busy || padActive
     input.min = lo
     input.max = hi
     if (!s.fresh) output.textContent = '—'
@@ -184,7 +208,10 @@ function render(s) {
       paintAngle(i, s.angle[i])
     }
     readonly.hidden = s.writable[i]
-    for (const b of buttons) b.disabled = !(sim || canDrive) || !s.writable[i] || busy
+    buttons.forEach((b,j) => {
+      b.disabled = !(sim || canDrive) || !s.writable[i] || busy || padActive
+      b.classList.toggle('moving', padActive && s.pad.axis === i && s.pad.direction === (j ? 1 : -1))
+    })
     const cells = telemetry.cells
     const outside = s.angle[i] < lo || s.angle[i] > hi
     cells[1].className = outside ? 'bad' : ''
@@ -245,7 +272,10 @@ function pulse() {
     return post('poll')
   }
   if (held) return post('jog', {axis:held.axis, value:held.value})
-  if (state?.mode === 'active' && state.owned && document.hasFocus() && !document.hidden) return post('hold')
+  if (state?.owned && document.hasFocus() && !document.hidden) {
+    if (state.pad?.active) return post('pad_beat')
+    if (state.mode === 'active') return post('hold')
+  }
   return post('poll')
 }
 
@@ -273,7 +303,7 @@ function stop() {
 }
 
 function leave() {
-  const active = held || state?.mode === 'active' && state.owned || busy
+  const active = held || (state?.mode === 'active' || state?.pad?.active) && state.owned || busy
   dragging = null
   release(false)
   if (active) send('stop', {}, true).catch(() => {})
@@ -293,6 +323,12 @@ window.addEventListener('keydown', e => {
 })
 
 $('stop').onclick = stop
+$('padToggle').onclick = () => {
+  if (state.pad.active) return action('pad_off')
+  if (held || dragging != null) return notice('请先停止点动')
+  const axis = state.writable[selected] ? selected : state.writable.indexOf(true)
+  action('pad_on', {axis, value:speed})
+}
 $('reset').onclick = async () => {
   await action('reset')
   if (state?.mode === 'sim') {

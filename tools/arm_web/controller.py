@@ -8,6 +8,7 @@ import time
 
 import numpy as np
 import pinocchio as pin
+from joycon import JoyCon
 
 TOOLS = Path(__file__).resolve().parents[1]
 DESCRIPTION = TOOLS.parent / "mockway_description"
@@ -44,6 +45,8 @@ class Arm:
         self.lock = threading.Lock()
         self.done = threading.Event()
         self.worker = threading.Thread(target=self.run, name="arm-control")
+        self.pad = JoyCon()
+        self.listener = threading.Thread(target=self.pad.listen, args=(self.done,), name="left-joycon")
         self.adapter = self.group = None
         self.fault = ""
         self.mode = "sim"
@@ -58,13 +61,18 @@ class Arm:
         return pin.computeGeneralizedGravity(self.model, self.data, self.q).copy()
 
     def transition(self, owner=None):
+        self.pad.end()
+        self.target = self.q.copy()
+        self.change_input(owner)
+
+    def change_input(self, owner):
         # Invalidates requests still in flight from any earlier operating mode.
+        # Changing between mouse and pad must preserve the current MIT target.
         self.epoch = secrets.token_hex(16)
         self.owner = owner
         self.seq = -1
         self.jog = None
         self.last_input = self.last_tick = time.monotonic()
-        self.target = self.q.copy()
 
     def connect(self, port, bitrate):
         if self.mode != "sim":
@@ -198,9 +206,17 @@ class Arm:
         self.transition()
 
     def expire(self, now):
-        if self.mode == "active" and now - self.last_input >= LEASE:
+        if (self.mode == "active" or self.pad.axes) and now - self.last_input >= LEASE:
             self.stop()
-            self.fault = "网页心跳超时，已请求失能"
+            self.fault = "网页心跳超时，已停止控制"
+        elif self.pad.axes:
+            pad = self.pad.state(now)
+            self.jog = None
+            if pad["abort"]:
+                self.stop()
+                self.fault = pad["abort"] + "，已停止控制"
+            elif pad["direction"] and now - self.last_input < JOG_TIMEOUT:
+                self.jog = (pad["axis"], math.radians(pad["speed"] * pad["direction"]))
         elif self.jog and now - self.last_input >= JOG_TIMEOUT:
             self.jog = None
 
@@ -240,6 +256,27 @@ class Arm:
             finally:
                 if self.adapter:
                     self.adapter.close()
+        if self.listener.is_alive():
+            self.listener.join(timeout=1)
+
+    def begin_pad(self, msg, client, now):
+        if self.mode == "sim":
+            axes, speeds = tuple(range(6)), (5, 15, 30)
+        elif self.mode == "active" and self.owner == client:
+            axes = tuple(i for i, output in enumerate(self.outputs) if output)
+            speeds = (1, 3, 5)
+        else:
+            raise Rejected("请先在当前页面确认使能")
+        axis, speed = msg.get("axis"), msg.get("value")
+        if (self.jog or type(axis) is not int or axis not in axes
+                or type(speed) is not int or speed not in speeds):
+            raise Rejected("请停止点动并选择可用关节和速度")
+        try:
+            self.pad.begin(axes, axis, speed, now)
+        except ValueError as exc:
+            raise Rejected(str(exc)) from exc
+        self.change_input(client)
+        self.fault = ""
 
     def command(self, msg, client):
         op = msg.get("op")
@@ -254,7 +291,17 @@ class Arm:
         if (msg.get("epoch") != self.epoch or type(stamp) not in (float, int)
                 or not now - LEASE < stamp <= now):
             raise Rejected("状态已变更，请重新操作")
-        if op == "connect":
+        if self.pad.axes:
+            if client != self.owner or op not in ("pad_beat", "pad_off"):
+                raise Rejected("手柄正在控制，请先退出手柄或按停止")
+            if op == "pad_off":
+                self.pad.end()
+                self.change_input(client)
+            else:
+                self.last_input = now
+        elif op == "pad_on":
+            self.begin_pad(msg, client, now)
+        elif op == "connect":
             self.connect(msg.get("port"), msg.get("bitrate"))
         elif op == "disconnect":
             if self.mode == "active" and client != self.owner:
@@ -305,7 +352,8 @@ class Arm:
         sim = self.mode == "sim"
         fresh = sim or (self.mode != "fault" and self.updated > 0)
         pin.forwardKinematics(self.model, self.data, self.q)
-        return dict(mode=self.mode, fault=self.fault, epoch=self.epoch, at=time.monotonic(),
+        now = time.monotonic()
+        return dict(mode=self.mode, fault=self.fault, epoch=self.epoch, at=now, pad=self.pad.state(now),
                     owned=self.owner == client, fresh=fresh,
                     port=self.adapter.port if self.adapter else "",
                     bitrate=self.adapter.can_baudrate if self.adapter else 0,

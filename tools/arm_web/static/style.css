@@ -68,8 +68,21 @@ h2 svg { color:var(--teal); width:20px; height:20px }
 #speed button { flex:1; border-radius:5px; font:500 13px var(--mono); gap:0; height:27px; background:transparent; border:none; padding:0 4px; color:var(--muted) }
 #speed button:hover:enabled { background:#293038 }
 #speed [aria-pressed=true] { color:var(--teal); background:#203935 }
+#pad { display:flex; align-items:center; gap:7px; min-height:48px; border-bottom:1px solid var(--line); font-size:13px }
+#pad svg { width:17px; height:22px; color:var(--muted) }
+#pad.ready svg,#pad.ready span { color:var(--teal) }
+#padState { flex:1; font-size:12px; color:var(--muted) }
+#padToggle { padding:0 10px; height:29px; font-size:12px; color:var(--teal); background:#203935; border-color:#31544e }
+#padToggle[aria-pressed=true] { color:var(--text); background:#292f38; border-color:#424851 }
+#padToggle:disabled { opacity:.6 }
+#padToggle:enabled:hover { border-color:var(--teal) }
 #axes { display:grid; flex:1; grid-template-rows:repeat(6,1fr) }
 .axis { display:flex; flex-direction:column; justify-content:center; gap:9px; border-bottom:1px solid #2a3037; min-height:76px }
+.axis .track button.moving { background:var(--teal); opacity:1; color:#10201e }
+@media(min-width:801px) {
+  #pad:not([hidden]) + #axes .axis { min-height:65px; gap:5px }
+  #controls:has(#pad:not([hidden])) .hint { padding:9px 0 }
+}
 .axis label { display:flex; align-items:baseline; font-size:13px; color:var(--muted); gap:10px; cursor:pointer }
 .axis strong { font:600 16px var(--mono); color:#eef3fa }
 .axis.selected strong,.axis.selected output,tr.selected td:first-child { color:var(--teal) }

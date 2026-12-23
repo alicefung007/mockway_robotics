@@ -28,6 +28,25 @@ npm install --prefix build/dynamics --no-save three@0.182.0
 
 模型使用[主 URDF](../../mockway_description/urdf/mockway_description.urdf) 和对应 STL。Pinocchio 计算相对基座的 link6 原点坐标，单位为 mm，未加工具偏移。仿真中的重力矩为模型估算值，不包含外接负载。导出数据保存当前六轴快照为 CSV。
 
+## 用左 Joy-Con 点动（macOS）
+
+用蓝牙连接一只 Joy-Con (L)，竖握，摇杆在上、滑轨在右。控制台直接通过 macOS IOHIDManager 读取左手柄（057e:2006），无需安装额外驱动。手柄休眠时按 L 唤醒。请先在仿真里核对按键和运动方向。
+
+1. 在“关节控制”中选点动速度，点选关节或从 J1 开始。松开按键并将摇杆回中，点击“启用手柄”。该操作不会使能电机。实机需先按下文连接并在网页上确认使能。
+2. 保持控制台在前台。当前关节会高亮，手柄栏显示轴号及输入。手柄控制时锁定速度档位，停用鼠标点动和滑杆。
+
+| 操作 | 效果 |
+| --- | --- |
+| 松开 ZL，摇杆回中，按方向键 ← 或 → | 切换上一个或下一个关节。仿真可选六轴，实机跳过 J6 和其他只读轴 |
+| 摇杆回中后按住 ZL，再上推或下推摇杆 | 以所选速度正向或负向点动。斜推不运动 |
+| 松开 ZL 或摇杆回中 | 停止推进目标角，实机继续位置保持和重力补偿 |
+| 网页“退出手柄” | 交回网页控制，保留目标位置和当前使能状态 |
+| 手柄 − 键（手柄控制期间）、网页“停止”或 Esc | 退出手柄控制并尝试失能本程序控制的电机 |
+
+**断连或失能可能导致机械臂下坠。** 手柄控制期间，设备移除、数据中断达 180 ms、控制页失焦或心跳超时都会触发停止。重连后不会自动恢复运动。手柄按键不具备硬件急停功能。
+
+手柄输入解析依据 [Joy-Con 蓝牙报告格式](https://github.com/dekuNukem/Nintendo_Switch_Reverse_Engineering/blob/master/bluetooth_hid_notes.md) 和 [SDL 的左手柄竖握映射](https://github.com/libsdl-org/SDL/blob/main/src/joystick/hidapi/SDL_hidapi_switch.c)，支持 0x3F 以及 0x30、0x31 输入报告，不向手柄写入配置。
+
 ## 实机操作
 
 **失能后机械臂可能下坠。** 先设置防坠支撑，清空运动范围，确保独立硬件急停可用。网页按钮、心跳和软件限位均不能代替硬件保护。程序没有碰撞检测或路径规划。有关手动控制和防护措施，参见 [OSHA 机器人系统安全指南](https://www.osha.gov/otm/section-4-safety-hazards/chapter-4)。
