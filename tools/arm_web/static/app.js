@@ -1,5 +1,6 @@
 const $ = id => document.getElementById(id)
 const icons = {
+  play:'M5 3v18l15-9z',
   joy:'M9 2h7a2 2 0 0 1 2 2v16a2 2 0 0 1-2 2H9a4 4 0 0 1-4-4V6a4 4 0 0 1 4-4z M14 8a2.5 2.5 0 1 1-5 0 2.5 2.5 0 0 1 5 0 M9 16h5m-2.5-2.5v5',
   plug:'M9 3v5m6-5v5M5 8h14M7 8v5a5 5 0 0 0 10 0V8m-5 10v4',
   stop:'M7 2h10l5 5v10l-5 5H7l-5-5V7z M9 9h6v6H9z',
@@ -101,15 +102,19 @@ for (const el of document.querySelectorAll('[data-icon]')) {
   el.innerHTML = '<path d="' + icons[el.dataset.icon] + '"/>'
 }
 
-function setSpeed(sim, current) {
+function setSpeed(s) {
   const panel = $('speed').lastElementChild
   panel.replaceChildren()
-  speed = current || (sim ? 15 : 1)
-  for (const value of sim ? [5, 15, 30] : [1, 3, 5]) {
+  const sim = s.mode === 'sim'
+  // A still-running older Python service only accepts slow hardware jogs.
+  const presets = s.jog_speeds ?? (sim ? [5, 15, 30] : [1, 3, 5])
+  speed = s.pad?.speed || presets[sim ? 1 : 0]
+  for (const value of presets) {
     const button = document.createElement('button')
     button.textContent = value + '°/s'
     button.setAttribute('aria-pressed', speed === value)
     button.onclick = () => {
+      if (held) return
       speed = value
       for (const b of panel.children) b.setAttribute('aria-pressed', b === button)
     }
@@ -139,6 +144,102 @@ function renderPad(pad, canDrive, owned) {
 
 function number(value, digits = 2) {
   return Math.abs(value) < .5 * 10 ** -digits ? (0).toFixed(digits) : value.toFixed(digits)
+}
+
+const phases = {aligning:'对齐起点', rewinding:'沿原路倒回', settling:'等待起点对齐',
+  playing:'正向重放', resuming:'对齐续接点'}
+const playing = s => !!phases[s?.motion?.phase]
+let continuing = false
+
+function clock(seconds) {
+  const tenths = Math.floor(seconds * 10)
+  return String(Math.floor(tenths / 600)).padStart(2,'0') + ':' +
+    String(Math.floor(tenths / 10) % 60).padStart(2,'0') + '.' + tenths % 10
+}
+
+function renderMotion(s) {
+  const m = s.motion
+  $('motion').hidden = !m
+  if (!m) return
+  const sim = s.mode === 'sim', recording = m.phase === 'recording', running = playing(s)
+  const other = !s.owned && (s.mode === 'active' || recording || running || s.pad?.active)
+  $('motion').classList.toggle('recording', recording)
+  $('motion').classList.toggle('playing', running)
+  const label = recording ? '录制中 · ' + m.frames + ' 帧' : phases[m.phase] || m.message ||
+    (m.ready ? '已录制' : '动作录像')
+  $('motionState').textContent = (other && (recording || running) ? '其他页面 · ' : '') + label
+  const hasProgress = running || m.paused === 'replay'
+  $('motionTime').textContent = hasProgress ? clock(m.elapsed) + ' / ' + clock(m.duration) : clock(m.duration)
+  $('motionProgress').max = recording ? m.max_seconds : m.duration || 1
+  $('motionProgress').value = hasProgress ? m.elapsed : m.duration
+  const partial = m.paused === 'record'
+  $('resume').hidden = !m.paused
+  $('resume').textContent = partial ? '继续录制' : '继续重放'
+  $('resume').disabled = busy || other || s.mode !== 'active' || s.pad?.active
+  $('resume').title = s.mode !== 'active' ? '请先确认使能' : s.pad?.active ? '请退出手柄' : '核对续接点后继续'
+  $('record').lastElementChild.textContent = recording ? '结束录制' : partial ? '保存已录部分' : '开始录制'
+  $('record').setAttribute('aria-pressed', recording)
+  $('record').disabled = busy || other || running || (!partial && !recording && !m.recordable)
+  $('record').title = recording || partial ? '结束并保留本次轨迹' : !m.recordable ? '请检查使能状态、关节限位和反馈' :
+    '记录六轴实际角度和时间，最多 5 分钟。新录像完成后替换上一段。'
+  $('replay').hidden = partial
+  $('replay').lastElementChild.textContent = running ? '结束重放' : m.paused ? '从头重放' : '重放'
+  $('replay').setAttribute('aria-pressed', running)
+  $('replay').querySelector('svg').innerHTML = '<path d="' + (running ? 'M4 4h16v16H4z' : icons.play) + '"/>'
+  $('replay').disabled = busy || other || !m.ready || recording || s.pad?.active ||
+    (!sim && s.mode !== 'active')
+  $('replay').title = running ? '中止重放并保持当前目标' :
+    s.pad?.active ? '请先退出手柄' : !m.ready ? '请先录制一段动作' :
+    s.mode === 'monitor' ? '实机重放需要先确认使能' : sim ? '从录像起点重放一次' : '查看实机起点与回程，确认后重放一次'
+  if ($('replayDialog').open) renderReplayPlan(s)
+}
+
+function renderReplayPlan(s) {
+  const m = s.motion
+  if (!s.owned || s.mode !== 'active' || !(continuing ? m.paused : m.start)) return $('replayDialog').close()
+  const slow = m.return_speed ?? s.jog_speeds[0], fast = s.jog_speeds.at(-1)
+  const recording = continuing && m.paused === 'record'
+  const aligned = continuing && s.angle.every((a,i) => !s.writable[i] || Math.abs(a - m.resume_pose[i]) <= m.align_deg)
+  const route = continuing ? (aligned ? 'resume' : '') : m.route || ''
+  const start = $('replayStart')
+  if (start.value !== route) $('replayVerified').checked = false
+  start.value = route
+  const moving = s.speed.some((v,i) => s.writable[i] && Math.abs(v) > 5)
+  start.disabled = !route || busy || moving
+  const title = recording ? '继续录制' : continuing ? '继续重放' : '实机动作重放'
+  $('replayTitle').textContent = title
+  $('refAngle').textContent = continuing ? '续接点 °' : '起点 °'
+  $('endAngle').textContent = continuing ? '偏差 °' : '终点 °'
+  start.textContent = continuing ? '确认' + title : route === 'rewind' ? '确认倒回并重放' : '确认重放'
+  if (continuing) {
+    $('replayPlan').textContent = !aligned ? '请取消后点动对齐续接点，再点“' + title + '”。' :
+      recording ? '将接在已录的 ' + clock(m.duration) + ' 后继续录制。停机和重新对齐的过程不计入录像。' :
+      '将以每轴最高 ' + slow + '°/s 对齐续接点，然后从 ' + clock(m.elapsed) + ' 继续' + phases[m.resume_phase] + '。'
+    $('replayLimit').textContent = '每个出力轴与续接点的偏差须在 ' + m.align_deg + '° 以内。J6 只读。'
+  } else {
+    $('replayPlan').textContent = !route ? '当前姿态偏离两端。请取消后手动对齐起点或终点，再点重放。' :
+      route === 'rewind' ? '当前靠近终点。将沿录像轨迹以每轴最高 ' + slow + '°/s 倒回起点，再正向重放。' :
+      '当前靠近起点。将以每轴最高 ' + slow + '°/s 对齐起点，再正向重放。'
+    $('replayLimit').textContent = '每个出力轴须与同一端相差不超过 ' + m.align_deg + '°。录像 ' +
+      clock(m.clip_duration ?? m.duration) + '，正放每轴最高 ' + fast + '°/s。J6 只读。'
+  }
+  if (moving) $('replayPlan').textContent = '请等关节静止后再确认。'
+  $('replayWarn').textContent = (recording ? '继续录制不会自动运动。' :
+    '实机会自动运动，无碰撞检测。结束重放会保持目标。') + '按 Esc 会请求失能，机械臂可能下坠。'
+  const table = $('replayAngles')
+  table.replaceChildren()
+  s.angle.forEach((angle,i) => {
+    if (!s.writable[i]) return
+    const row = table.insertRow()
+    row.insertCell().textContent = 'J' + (i+1)
+    row.insertCell().textContent = number(angle)
+    for (const pose of continuing ? [m.resume_pose] : [m.start, m.end]) {
+      const cell = row.insertCell()
+      cell.textContent = number(pose[i])
+      cell.className = Math.abs(pose[i] - angle) <= m.align_deg ? 'aligned' : 'warn'
+    }
+    if (continuing) row.insertCell().textContent = number(angle - m.resume_pose[i])
+  })
 }
 
 function renderJog({mode, jog, tracking_limit_deg}) {
@@ -182,7 +283,7 @@ function renderTrackingFault({mode, last_tracking_fault: fault}) {
     `上次力矩保护 · J${axis+1} · 估算 ${number(fault.estimate, 3)} N·m · 限值 ±${fault.limit} N·m · ${time}` :
     `上次实机超差 · J${axis+1} · ${number(error)}° · ${time}`
   const same = jog?.axis === axis
-  $('trackingMotion').textContent = same ?
+  $('trackingMotion').textContent = fault.replay ? '动作重放 · ' + phases[fault.replay] : same ?
     `点动 J${axis+1} · ${number(jog.speed, 0)}°/s · ${jog.cycles} 个周期 · 目标变化 ${number(target - jog.start_target)}° · 实测变化 ${number(angle - jog.start_angle)}°` :
     `J${axis+1} 保持位置 · ${jog ? '当时点动 J' + (jog.axis + 1) : '当时无点动'}`
   const goal = fault.pending ? '拟定目标（未发送）' : '目标'
@@ -210,27 +311,34 @@ function render(s) {
   if (state?.epoch !== s.epoch) {
     release(false)
     dragging = null
-    setSpeed(sim, s.pad?.speed)
+    if (!state || state.mode !== s.mode || s.pad?.active || state.pad?.active) setSpeed(s)
     if (state) $('confirm').close()
+    $('replayDialog').close()
   }
   state = s
   // Always retain the current server timestamp, even when the arm is stationary.
   const key = JSON.stringify([s.epoch, s.fault, s.fresh, s.angle, s.speed, s.torque, s.motors,
-    s.owned, s.pad, s.jog, s.tracking_limit_deg, s.last_tracking_fault, busy, dragging, !!draw])
+    s.owned, s.pad, s.motion, s.jog, s.tracking_limit_deg, s.last_tracking_fault, busy, dragging, !!draw])
   if (key === rendered) return
   rendered = key
-  const mode = {sim:'仿真模式', monitor:'实机 · 只读', active:s.owned?'实机 · 已使能':'其他页面控制中', fault:'连接故障'}
+  const mode = {sim:'仿真模式', monitor:'实机 · 只读', active:s.owned?'实机 · 已使能':'其他页面控制中',
+    fault:s.can_recheck?'实机 · 保护停机':'连接故障'}
   $('mode').lastElementChild.textContent = mode[s.mode]
   $('mode').className = 'status' + (active ? ' real' : !s.fresh ? ' error' : '')
   $('connect').lastElementChild.textContent = sim ? '连接 SLCAN' : '断开连接'
+  $('connect').title = !sim && (s.motion?.ready || s.motion?.paused) ? '断开会清除实机录像与续接进度' : ''
   const padActive = !!s.pad?.active
-  $('connect').disabled = busy || padActive || active && !s.owned
+  const recording = s.motion?.phase === 'recording', running = playing(s)
+  const locked = running || (recording && !s.owned)
+  $('connect').disabled = busy || padActive || recording || running || active && !s.owned
+  $('recheck').hidden = !s.can_recheck
+  $('recheck').disabled = busy || !s.can_recheck
   $('enable').hidden = s.mode !== 'monitor'
-  $('enable').disabled = busy || !draw || !s.writable.some(Boolean) ||
+  $('enable').disabled = busy || recording || !draw || !s.writable.some(Boolean) ||
     s.motors.some((m,i) => m.enabled || m.error || s.writable[i] &&
       (s.angle[i] < s.limits[i][0] || s.angle[i] > s.limits[i][1]))
   $('reset').hidden = !sim
-  $('reset').disabled = busy || padActive
+  $('reset').disabled = busy || padActive || running || recording
   $('export').disabled = !s.fresh
   $('source').textContent = sim ? '仿真数据' : s.fresh ? s.port + ' · ' + s.bitrate/1000 + ' kbps' : '反馈已失效'
   $('torque').textContent = sim ? '重力矩' : '力矩'
@@ -238,9 +346,17 @@ function render(s) {
   $('hint').textContent = sim ? '按住 − / + 点动，或拖动滑杆调整仿真姿态' :
     canDrive ? '松开保持目标，Esc 请求失能。请注意 J5 线束。' :
     active ? '请在使能电机的页面操作。此处仍可请求停止。' :
+    s.can_recheck ? '支撑好机械臂并排除超限原因后，点“复查反馈”。断开会清除录像。' :
     !s.fresh ? '反馈已失效，请检查实机后断开连接。' :
     '核对六轴反馈后再使能。所有电机须失能且无故障。'
-  renderPad(s.pad, sim || canDrive, s.owned)
+  renderPad(s.pad, !locked && (sim || canDrive), s.owned)
+  renderMotion(s)
+  if (running) {
+    for (const b of $('speed').querySelectorAll('button')) b.disabled = true
+    $('hint').textContent = '结束重放会保持目标。' + (sim ? 'Esc 停止仿真。' : 'Esc 请求失能，机械臂可能下坠。')
+  } else if (recording && s.mode === 'monitor') {
+    $('hint').textContent = '正在只读录制六轴反馈。结束录制后，需确认使能才能重放。'
+  }
   renderJog(s)
   renderTrackingFault(s)
   if (lastFault !== s.fault) {
@@ -253,7 +369,7 @@ function render(s) {
   axes.forEach(({input, buttons, output, readonly, telemetry}, i) => {
     const [lo, hi] = s.limits[i]
     const m = s.motors[i]
-    input.disabled = !sim || busy || padActive
+    input.disabled = !sim || busy || padActive || locked
     input.min = lo
     input.max = hi
     if (!s.fresh) output.textContent = '—'
@@ -263,7 +379,7 @@ function render(s) {
     }
     readonly.hidden = s.writable[i]
     buttons.forEach((b,j) => {
-      b.disabled = !(sim || canDrive) || !s.writable[i] || busy || padActive
+      b.disabled = !(sim || canDrive) || !s.writable[i] || busy || padActive || locked
       b.classList.toggle('moving', padActive && s.pad.axis === i && s.pad.direction === (j ? 1 : -1))
     })
     const cells = telemetry.cells
@@ -295,12 +411,14 @@ async function post(op, args) {
     const response = await send(op, args)
     const result = await response.json()
     if (!response.ok) {
-      if (!state?.fault && (!['jog','hold'].includes(op) || held)) notice(result.error)
+      if (op === 'recheck') notice(result.error, true)
+      else if (!state?.fault && !op.endsWith('_beat') && (!['jog','hold'].includes(op) || held)) notice(result.error)
       release(false)
       resync = true
       return
     }
     render(result)
+    if (op === 'recheck' && result.mode === 'monitor') notice('复查通过，当前只读。确认使能后从当前姿态保持。')
     if (op === 'stop' && !result.fault) {
       notice(result.mode === 'sim' ? '仿真点动已停止' : '已停止本页面控制，请核对电机使能状态')
     }
@@ -314,7 +432,8 @@ async function post(op, args) {
     $('view').classList.add('stale')
     $('data').classList.add('offline')
     $('source').textContent = '数据已过期'
-    for (const el of document.querySelectorAll('#controls button,#controls input,#connect,#export')) el.disabled = true
+    $('replayDialog').close()
+    for (const el of document.querySelectorAll('#controls button,#controls input,#connect,#export,#motion button')) el.disabled = true
     notice('无法获取最新反馈，已停止发送点动。请检查 Python 服务与实机。', true)
     console.error(err)
   }
@@ -327,7 +446,9 @@ function pulse() {
   }
   if (held) return post('jog', {axis:held.axis, value:held.value})
   if (state?.owned && document.hasFocus() && !document.hidden) {
+    if (playing(state)) return post('replay_beat')
     if (state.pad?.active) return post('pad_beat')
+    if (state.motion?.phase === 'recording') return post(state.mode === 'monitor' ? 'record_beat' : 'hold')
     if (state.mode === 'active') return post('hold')
   }
   return post('poll')
@@ -357,7 +478,8 @@ function stop() {
 }
 
 function leave() {
-  const active = held || (state?.mode === 'active' || state?.pad?.active) && state.owned || busy
+  const active = held || (state?.mode === 'active' || state?.pad?.active ||
+    playing(state) || state?.motion?.phase === 'recording') && state.owned || busy
   dragging = null
   release(false)
   if (active) send('stop', {}, true).catch(() => {})
@@ -377,6 +499,29 @@ window.addEventListener('keydown', e => {
 })
 
 $('stop').onclick = stop
+$('replayStop').onclick = stop
+$('recheck').onclick = () => action('recheck')
+$('record').onclick = () => {
+  if (held || dragging != null) return notice('请先松开点动键或滑杆')
+  action(state.motion.phase === 'recording' || state.motion.paused === 'record' ? 'record_end' : 'record')
+}
+$('resume').onclick = () => openMotionDialog(true)
+$('replay').onclick = () => openMotionDialog(false)
+function openMotionDialog(resume) {
+  if (playing(state)) return action('replay_end')
+  if (held || dragging != null) return notice('请先松开点动键或滑杆')
+  if (state.mode === 'sim') return action('replay')
+  continuing = resume
+  $('replayVerified').checked = false
+  renderReplayPlan(state)
+  $('replayDialog').showModal()
+}
+$('replayDialog').onsubmit = e => {
+  e.preventDefault()
+  if (!$('replayVerified').checked || $('replayStart').disabled) return
+  $('replayDialog').close()
+  action(continuing ? 'resume' : 'replay', {confirmed:true, route:$('replayStart').value})
+}
 $('padToggle').onclick = () => {
   if (state.pad.active) return action('pad_off')
   if (held || dragging != null) return notice('请先停止点动')
@@ -419,6 +564,10 @@ $('enable').onclick = () => {
   if (state.tracking_limit_deg != null) {
     $('device').textContent += ` · 跟随误差上限 ${state.tracking_limit_deg}°，估算总力矩超限也会停机。`
   }
+  if (state.jog_speeds) {
+    $('device').textContent += ` 网页和手柄点动速度为 ${state.jog_speeds.join('、')}°/s，默认 ${state.jog_speeds[0]}°/s。`
+  }
+  if (state.motion?.paused) $('device').textContent += ' 录像进度已保留。使能后只保持当前姿态，需要另行确认继续。'
   $('confirm').showModal()
 }
 $('confirm').onsubmit = e => {

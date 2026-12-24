@@ -130,16 +130,17 @@ class ArmTests(unittest.TestCase):
 
     def test_pad_never_arms_and_minus_disables_only_owned_axes(self):
         self.connect()
+        self.assertEqual(tuple(self.state["jog_speeds"]), (5, 10, 20))
         self.pad()
         with self.assertRaises(Rejected):
-            self.call("pad_on", axis=0, value=1)
+            self.call("pad_on", axis=0, value=20)
         self.assertFalse(self.bus.enabled)
         self.call("enable", confirmed=True)
         self.pad()
-        for axis, value in [(5, 1), (4, 15), (-1, 1), (3, True)]:
+        for axis, value in [(5, 20), (4, 3), (4, 15), (4, 30), (-1, 5), (3, True)]:
             with self.assertRaises(Rejected):
                 self.call("pad_on", axis=axis, value=value)
-        self.call("pad_on", axis=4, value=3)
+        self.call("pad_on", axis=4, value=10)
         self.pad(buttons=8)
         self.pad()
         self.pad(triggers=128)
@@ -156,10 +157,31 @@ class ArmTests(unittest.TestCase):
         self.assertEqual(self.arm.mode, "monitor")
         self.assertNotIn(6, {mid for mid, _ in self.frames()})
 
+    def test_pad_uses_web_presets_and_releasing_zl_holds_target(self):
+        self.enable()
+        for speed in self.state["jog_speeds"]:
+            with self.subTest(speed=speed):
+                self.pad()
+                self.call("pad_on", axis=1, value=speed)
+                self.pad(triggers=128)
+                for hat, direction in [(6, 1), (2, -1)]:
+                    self.pad(triggers=128, hat=hat)
+                    self.arm.expire(time.monotonic())
+                    before = self.arm.target[1]
+                    self.arm.drive(.04)
+                    self.assertAlmostEqual(np.rad2deg(self.arm.target[1] - before),
+                                           direction * speed * .04)
+                self.pad(hat=2)  # Stick still deflected, ZL released.
+                self.arm.expire(time.monotonic())
+                target = self.arm.target.copy()
+                self.arm.drive(.04)
+                np.testing.assert_array_equal(self.arm.target, target)
+                self.assertEqual(self.call("pad_off")["jog"]["status"], "hold")
+
     def test_pad_loss_disables_and_explicit_exit_keeps_target(self):
         self.enable()
         self.pad()
-        self.call("pad_on", axis=0, value=1)
+        self.call("pad_on", axis=0, value=20)
         self.pad(triggers=128)
         self.pad(triggers=128, hat=2)
         self.arm.last_tick -= .04
@@ -171,7 +193,7 @@ class ArmTests(unittest.TestCase):
         self.assertIsNone(self.arm.jog)
         np.testing.assert_array_equal(self.arm.target, target)
         self.pad()
-        self.call("pad_on", axis=0, value=1)
+        self.call("pad_on", axis=0, value=20)
         self.arm.pad.last -= TIMEOUT
         self.arm.tick()
         self.assertFalse(self.bus.enabled)
@@ -179,6 +201,7 @@ class ArmTests(unittest.TestCase):
 
     def test_startup_and_simulation(self):
         self.assertEqual(self.state["mode"], "sim")
+        self.assertEqual(tuple(self.state["jog_speeds"]), (5, 15, 30))
         self.assertIsNone(self.arm.adapter)
         initial = self.state["transforms"][6]
         self.call("pose", axis=4, value=-180)
@@ -200,6 +223,304 @@ class ArmTests(unittest.TestCase):
             with self.assertRaises(Rejected):
                 self.call("jog", axis=axis, value=value)
         self.assertIsNone(self.arm.jog)
+
+    def test_record_sim_exclusive_replay_once_and_keep_last_valid_clip(self):
+        start = self.arm.q.copy()
+        self.assertEqual(self.call("record")["motion"]["phase"], "recording")
+        for op in ("record_end", "pose", "hold", "pad_on", "reset", "replay"):
+            with self.subTest(op=op), self.assertRaises(Rejected):
+                self.call(op, client="other", axis=1, value=5)
+        self.call("pose", axis=0, value=25)
+        self.arm.tick()
+        self.call("pose", axis=5, value=10)
+        end = self.arm.q.copy()
+        self.assertTrue(self.call("record_end")["motion"]["ready"])
+        clip = self.arm.clip
+        self.call("record")
+        self.assertIn("未录到", self.call("record_end")["motion"]["message"])
+        self.assertIs(self.arm.clip, clip)
+        self.assertEqual(self.call("replay")["motion"]["phase"], "playing")
+        np.testing.assert_allclose(self.arm.q, start)
+        for op in ("jog", "pose", "hold", "pad_on", "reset", "record", "replay", "connect"):
+            with self.subTest(op=op), self.assertRaises(Rejected):
+                self.call(op, axis=1, value=5)
+        with self.assertRaises(Rejected):
+            self.call("replay_beat", client="other")
+        self.call("replay_beat")
+        self.arm.last_tick -= .04
+        self.arm.tick()
+        np.testing.assert_allclose(self.arm.q, end)
+        self.assertIsNone(self.arm.playback)
+        self.arm.tick()
+        np.testing.assert_allclose(self.arm.q, end)
+        self.call("poll")
+        self.call("replay")
+        self.call("stop", client="other")
+        self.assertIsNone(self.arm.playback)
+        self.connect()
+        self.assertFalse(self.state["motion"]["ready"])
+        self.call("disconnect")
+        self.assertIs(self.arm.clip, clip)
+
+    def record_monitor_move(self):
+        self.connect()
+        self.call("record")
+        self.call("record_beat")
+        self.bus.positions[1] += 72
+        self.bus.positions[6] += 24
+        self.arm.updated -= .1
+        self.arm.tick()
+        self.assertTrue(self.call("record_end")["motion"]["ready"])
+        self.assertFalse(self.bus.enabled)
+        self.assertEqual({mid for mid, _ in self.frames()}, {0x7ff})
+        with self.assertRaises(Rejected):
+            self.call("replay", confirmed=True, route="rewind")
+        self.call("enable", confirmed=True)
+        self.assertEqual(self.state["motion"]["route"], "rewind")
+
+    def test_real_rewind_and_forward_with_fake_encoder_following(self):
+        self.record_monitor_move()
+        for args in (dict(confirmed=False), dict(client="other"), dict(route="forward"),
+                     dict(at=time.monotonic() - JOG_TIMEOUT - .01)):
+            with self.subTest(args=args), self.assertRaises(Rejected):
+                self.call("replay", **(dict(confirmed=True, route="rewind") | args))
+        state = self.call("replay", confirmed=True, route="rewind")
+        self.assertEqual(state["motion"]["phase"], "rewinding")
+        old_epoch = state["epoch"]
+        start = self.arm.clip.poses[0][0]
+        targets = [self.arm.target[0]]
+        phases = []
+        for _ in range(20):
+            self.call("replay_beat")
+            phases.append(self.arm.playback.phase)
+            self.arm.last_tick -= .04
+            self.arm.tick()
+            targets.append(self.arm.target[0])
+            self.bus.positions[1] = 33584 + round((targets[-1] - start) * 65535 / 25)
+            if not self.arm.playback:
+                break
+        self.assertIsNone(self.arm.playback)
+        self.assertIn("settling", phases)
+        self.assertIn("playing", phases)
+        self.assertAlmostEqual(min(targets), start)
+        self.assertAlmostEqual(targets[-1], targets[0])
+        self.assertEqual(self.arm.mode, "active")
+        self.assertNotIn(6, {mid for mid, _ in self.frames()})
+        with self.assertRaises(Rejected):
+            self.call("replay_beat", epoch=old_epoch)
+        self.call("poll")
+        self.call("disconnect")
+        self.assertIsNone(self.arm.real_clip)
+
+    def test_real_replay_refuses_misalignment_and_cannot_resume_after_timeout(self):
+        self.record_monitor_move()
+        self.bus.positions[2] += 80
+        self.arm.drive(0)
+        self.assertIsNone(self.call("poll")["motion"]["route"])
+        with self.assertRaises(Rejected):
+            self.call("replay", confirmed=True, route="rewind")
+        self.bus.positions[2] -= 80
+        self.arm.drive(0)
+        self.call("replay", confirmed=True, route="rewind")
+        last_input = self.arm.last_input
+        with self.assertRaises(Rejected):
+            self.call("replay_beat", at=time.monotonic() - JOG_TIMEOUT - .01)
+        self.assertEqual(self.arm.last_input, last_input)
+        self.arm.last_input -= JOG_TIMEOUT + .01
+        before = self.arm.target.copy()
+        self.arm.tick()
+        self.assertIsNone(self.arm.playback)
+        np.testing.assert_array_equal(self.arm.target, before)
+        with self.assertRaises(Rejected):
+            self.call("replay_beat")
+        self.arm.last_input -= LEASE
+        self.arm.tick()
+        self.assertFalse(self.bus.enabled)
+
+    def test_replay_never_advances_if_feedback_stays_at_end(self):
+        self.record_monitor_move()
+        self.call("replay", confirmed=True, route="rewind")
+        player = self.arm.playback
+        player.step(player.turn, self.arm.q, self.arm.v)
+        self.assertEqual(player.phase, "settling")
+        player.wait = 1.99
+        self.arm.last_tick -= .04
+        self.arm.tick()
+        self.assertIsNone(self.arm.playback)
+        self.assertIn("未对齐起点", self.call("poll")["motion"]["message"])
+        self.assertEqual(self.arm.mode, "active")
+        self.assertAlmostEqual(self.arm.target[0], self.arm.clip.poses[0][0])
+        self.bus.positions[1] = 33584
+        self.arm.drive(0)
+        self.assertEqual(self.call("poll")["motion"]["route"], "forward")
+        self.call("replay", confirmed=True, route="forward")
+        self.assertEqual(self.arm.playback.turn, 0)
+        self.call("stop", client="other")
+        self.assertFalse(self.bus.enabled)
+        self.assertIsNone(self.arm.playback)
+
+    def test_record_active_uses_feedback_not_target_and_end_replay_holds(self):
+        self.enable()
+        self.pad()
+        self.call("pad_on", axis=0, value=10)
+        self.call("record")
+        self.pad(triggers=128)
+        self.pad(triggers=128, hat=6)
+        self.bus.positions[1] += 15
+        self.arm.last_tick -= .04
+        self.arm.tick()
+        self.pad()
+        self.arm.tick()
+        self.call("record_end")
+        np.testing.assert_allclose(self.arm.clip.poses[-1], self.arm.q)
+        self.assertNotAlmostEqual(self.arm.q[0], self.arm.target[0])
+        with self.assertRaises(Rejected):
+            self.call("replay", confirmed=True, route="rewind")
+        self.call("pad_off")
+        self.call("replay", confirmed=True, route="rewind")
+        self.arm.drive(.02)
+        before = self.arm.target.copy()
+        self.call("replay_end")
+        self.arm.tick()
+        np.testing.assert_array_equal(self.arm.target, before)
+        self.assertEqual(self.bus.enabled, set(range(1, 6)))
+
+    def test_replay_still_checks_torque_before_sending_any_motor_frame(self):
+        self.record_monitor_move()
+        self.call("replay", confirmed=True, route="rewind")
+        before = len(self.frames())
+        with patch.object(self.arm, "gravity", return_value=np.array([0, 0, 0, 2.999, 0, 0])):
+            with self.assertRaises(TorqueLimitError) as error:
+                self.arm.drive(.04)
+            self.assertEqual(len(self.frames()), before)
+            self.arm.failure(error.exception)
+        self.assertEqual(self.arm.mode, "fault")
+        self.assertFalse(self.bus.enabled)
+        self.assertIsNone(self.arm.playback)
+        self.assertEqual(self.arm.last_tracking_fault["replay"], "rewinding")
+
+    def test_recheck_is_read_only_and_cannot_bypass_enable_or_disabled_feedback(self):
+        self.enable()
+        old_epoch = self.state["epoch"]
+        self.bus.positions[2] += 500
+        with self.assertRaises(TrackingError) as trip:
+            self.arm.drive(0)
+        self.arm.failure(trip.exception)
+        fault = self.call("poll")
+        self.assertTrue(fault["can_recheck"])
+        self.assertFalse(self.bus.enabled)
+        before = len(self.frames())
+        with self.assertRaises(Rejected):
+            self.call("enable", confirmed=True)
+        self.bus.enabled.add(3)
+        with self.assertRaisesRegex(Rejected, "复查未通过"):
+            self.call("recheck")
+        self.assertEqual(self.arm.mode, "fault")
+        self.assertEqual(self.bus.enabled, {3})
+        self.bus.enabled.clear()
+        with patch.object(self.arm, "gravity", return_value=np.array([0, 0, 0, 2.999, 0, 0])):
+            with self.assertRaisesRegex(Rejected, "估算总力矩"):
+                self.call("recheck")
+        self.assertEqual(self.arm.mode, "fault")
+        state = self.call("recheck")
+        self.assertEqual(state["mode"], "monitor")
+        self.assertFalse(state["can_recheck"])
+        self.assertFalse(self.bus.enabled)
+        self.assertEqual({mid for mid, _ in self.frames()[before:]}, {0x7ff})
+        self.assertEqual(state["last_tracking_fault"], fault["last_tracking_fault"])
+        for args in ({}, dict(confirmed=True, epoch=old_epoch), dict(confirmed=True, epoch=fault["epoch"])):
+            with self.assertRaises(Rejected):
+                self.call("enable", **args)
+        self.call("enable", confirmed=True)
+        self.assertEqual(self.arm.mode, "active")
+        np.testing.assert_allclose(self.arm.target, self.arm.q)
+        self.assertIsNone(self.arm.jog)
+        self.assertIsNone(self.arm.playback)
+
+    def test_rewind_trip_recovers_from_last_checked_round_only_on_confirmation(self):
+        self.record_monitor_move()
+        clip = self.arm.clip
+        self.call("replay", confirmed=True, route="rewind")
+        self.arm.drive(.04)
+        last = self.arm.target.copy()
+        with patch.object(self.arm, "gravity", return_value=np.array([0, 0, 0, 2.999, 0, 0])):
+            with self.assertRaises(TorqueLimitError) as trip:
+                self.arm.drive(.04)
+            self.arm.failure(trip.exception)
+        motion = self.call("poll")["motion"]
+        self.assertEqual(motion["paused"], "replay")
+        self.assertAlmostEqual(motion["elapsed"], .04)
+        np.testing.assert_allclose(motion["resume_pose"], np.rad2deg(last))
+        self.call("recheck")
+        with self.assertRaises(Rejected):
+            self.call("resume", confirmed=True)
+        self.call("enable", confirmed=True)
+        self.arm.tick()
+        np.testing.assert_allclose(self.arm.target, self.arm.q)
+        self.assertIs(self.arm.clip, clip)
+        self.assertIsNone(self.arm.playback)
+        for args in ({}, dict(client="other", confirmed=True), dict(confirmed=True, at=0)):
+            with self.assertRaises(Rejected):
+                self.call("resume", **args)
+        self.assertEqual(self.call("resume", confirmed=True)["motion"]["phase"], "resuming")
+        self.arm.drive(.04)
+        np.testing.assert_allclose(self.arm.target, last)
+        self.arm.drive(.04)
+        self.assertEqual(self.arm.playback.phase, "rewinding")
+        self.assertAlmostEqual(self.arm.playback.elapsed, .08)
+        self.assertIs(self.arm.clip, clip)
+        self.assertNotIn(6, {mid for mid, _ in self.frames()})
+
+    def pause_recording(self):
+        self.enable()
+        self.call("record")
+        self.bus.positions[1] += 18
+        self.arm.tick()
+        clip = self.arm.recording
+        self.bus.positions[2] += 500
+        with self.assertRaises(TrackingError) as trip:
+            self.arm.tick()
+        self.arm.failure(trip.exception)
+        self.assertEqual(self.call("poll")["motion"]["paused"], "record")
+        self.assertIs(self.arm.paused, clip)
+        self.assertIsNone(self.arm.recording)
+        return clip
+
+    def test_record_resume_omits_disabled_gap_and_requires_alignment(self):
+        clip = self.pause_recording()
+        times = list(clip.times)
+        self.call("recheck")
+        self.call("enable", confirmed=True)
+        with self.assertRaisesRegex(Rejected, "续接点"):
+            self.call("resume", confirmed=True)
+        with self.assertRaises(Rejected):
+            self.call("record")
+        self.call("stop")
+        self.bus.positions[2] -= 500
+        self.call("enable", confirmed=True)
+        clip.start -= 30  # Simulate time spent disabled and manually realigning.
+        self.call("resume", confirmed=True)
+        self.assertIs(self.arm.recording, clip)
+        self.assertIsNone(self.arm.paused)
+        self.bus.positions[1] += 20
+        self.arm.tick()
+        self.call("record_end")
+        self.assertIs(self.arm.clip, clip)
+        self.assertEqual(clip.times[:len(times)], times)
+        self.assertLess(clip.times[-1] - times[-1], .35)
+        self.assertTrue(all(abs(q[1]) < 1e-6 for q in clip.poses))
+        self.assertGreater(clip.poses[-1][0], clip.poses[1][0])
+
+    def test_save_partial_recording_without_reenabling(self):
+        clip = self.pause_recording()
+        before = self.frames()
+        motion = self.call("record_end")["motion"]
+        self.assertTrue(motion["ready"])
+        self.assertNotIn("paused", motion)
+        self.assertIs(self.arm.clip, clip)
+        self.assertEqual(self.arm.mode, "fault")
+        self.assertEqual(before, self.frames())
+        self.assertFalse(self.bus.enabled)
 
     def test_observe_does_not_own_or_disable_external_motor(self):
         s = self.connect(enabled=[2])
@@ -244,21 +565,21 @@ class ArmTests(unittest.TestCase):
 
     def test_jog_report_matches_position_frames_for_all_outputs(self):
         self.enable()
+        self.assertEqual(tuple(self.state["jog_speeds"]), (5, 10, 20))
         self.assertIsNone(self.state["jog"])
         for i in range(5):
-            for sign in (-1, 1):
-                with self.subTest(axis=i, sign=sign):
-                    first = self.call("jog", axis=i, value=sign * 5)["jog"]
+            for speed in (-5, 5, -10, 10, -20, 20):
+                with self.subTest(axis=i, speed=speed):
+                    first = self.call("jog", axis=i, value=speed)["jog"]
                     self.assertEqual((first["axis"], first["source"], first["cycles"]), (i, "web", 0))
                     for _ in range(2):
-                        self.arm.last_tick -= .04
-                        self.arm.tick()
-                        live = self.call("jog", axis=i, value=sign * 5)["jog"]
+                        self.arm.drive(.04)
+                        live = self.call("jog", axis=i, value=speed)["jog"]
                     self.assertEqual(first["cycles"], 0)
                     self.assertEqual(live["id"], first["id"])
                     self.assertEqual((live["status"], live["cycles"]), ("running", 2))
-                    self.assertAlmostEqual(live["speed"], sign * 5)
-                    self.assertGreater(sign * (live["target"] - first["start_target"]), .35)
+                    self.assertAlmostEqual(live["speed"], speed)
+                    self.assertAlmostEqual(live["target"] - first["start_target"], speed * .08)
                     self.assertEqual(live["angle"], first["start_angle"])  # fixed PTY feedback
                     self.assertAlmostEqual(live["error"], live["target"] - live["angle"])
                     data = [frame for mid, frame in self.frames() if mid == i + 1][-1]
@@ -267,8 +588,21 @@ class ArmTests(unittest.TestCase):
                                            np.rad2deg(change * 25 / 65535), delta=.022)
                     done = self.call("hold")["jog"]
                     self.assertEqual(done, dict(live, status="hold"))
+                    self.arm.drive(.04)
+                    self.assertAlmostEqual(np.rad2deg(self.arm.target[i]), done["target"])
                     self.assertEqual(self.call("hold")["jog"], done)
         self.assertNotIn(6, {mid for mid, _ in self.frames()})
+
+    def test_fast_jog_still_checks_speed_axis_request_age_and_owner(self):
+        self.enable()
+        for args in (dict(value=20.01), dict(value=-30), dict(value=15), dict(axis=5),
+                     dict(at=time.monotonic() - JOG_TIMEOUT - .01), dict(client="other")):
+            with self.subTest(args=args), self.assertRaises(Rejected):
+                self.call("jog", **(dict(axis=0, value=20) | args))
+        self.assertIsNone(self.arm.jog)
+        self.arm.v[0] = np.deg2rad(35.1)
+        with self.assertRaisesRegex(RuntimeError, "J1 反馈速度过高"):
+            self.arm.check()
 
     def test_short_press_and_rejected_input_do_not_fake_motion(self):
         self.enable()
@@ -308,9 +642,11 @@ class ArmTests(unittest.TestCase):
 
     def test_watchdog_without_browser(self):
         self.enable()
-        self.call("jog", axis=1, value=1)
+        self.call("jog", axis=1, value=20)
+        before = self.arm.target.copy()
         self.arm.last_input -= JOG_TIMEOUT + .01
         self.arm.tick()
+        np.testing.assert_array_equal(self.arm.target, before)
         self.assertIsNone(self.arm.jog)
         self.assertTrue(self.bus.enabled)
         report = self.call("poll")["jog"]
@@ -372,7 +708,7 @@ class ArmTests(unittest.TestCase):
         self.arm.drive(0)  # The old tracking threshold no longer trips.
         self.arm.target[1] = self.arm.q[1] + np.deg2rad(5.75)
         self.arm.drive(0)
-        self.call("jog", axis=1, value=5)
+        self.call("jog", axis=1, value=20)
         before = len(self.frames())
         self.arm.last_tick -= .04
         self.arm.worker.start()
@@ -469,6 +805,9 @@ class ArmTests(unittest.TestCase):
         self.assertFalse(s["fresh"])
         self.assertIsNone(s["last_tracking_fault"])
         self.assertIn("失能未确认", s["fault"])
+        self.assertFalse(s["can_recheck"])
+        with self.assertRaises(Rejected):
+            self.call("recheck")
         self.assertEqual({mid for mid, data in self.frames() if data == DMMotor.CMD_DISABLE},
                          {1, 2, 3, 4, 5})
         with self.assertRaises(Rejected):

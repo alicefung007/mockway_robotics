@@ -49,7 +49,7 @@ h2 svg { color:var(--teal); width:20px; height:20px }
 #loading { position:absolute; top:48%; width:100%; text-align:center; pointer-events:none; color:var(--muted) }
 #view.stale #scene,#data.offline tbody { opacity:.2; pointer-events:none }
 #view.stale #position { visibility:hidden }
-#view.stale::after { content:'反馈中断，请核对实机状态'; position:absolute; inset:46% 0 auto; text-align:center; color:#ffcb99 }
+#view.stale::after { content:'反馈非实时，请核对实机状态'; position:absolute; inset:46% 0 auto; text-align:center; color:#ffcb99 }
 .toolbar { display:flex; gap:3px; position:absolute; right:16px; top:14px; padding:3px; background:#15191fc9; border:1px solid #343c46; border-radius:9px }
 .toolbar button { width:32px; height:30px; border-radius:5px }
 .toolbar [aria-pressed=true] { color:var(--teal); background:#233738 }
@@ -62,7 +62,7 @@ h2 svg { color:var(--teal); width:20px; height:20px }
 #controls { grid-row:1/3; grid-column:2; display:flex; flex-direction:column; padding:0 22px }
 #controls .heading { height:64px }
 #controls .heading button,#export { margin-right:-6px }
-#enable { height:32px; font-size:13px }
+#enable,#recheck { height:32px; font-size:13px }
 #speed { display:flex; align-items:center; justify-content:space-between; color:#bfc7d2; font-size:13px; gap:14px; padding-bottom:18px; border-bottom:1px solid var(--line) }
 #speed div { display:flex; padding:3px; background:#101419; border:1px solid #2c333b; border-radius:8px; flex:1; max-width:260px }
 #speed button { flex:1; border-radius:5px; font:500 13px var(--mono); gap:0; height:27px; background:transparent; border:none; padding:0 4px; color:var(--muted) }
@@ -100,6 +100,31 @@ h2 svg { color:var(--teal); width:20px; height:20px }
 .hint { display:flex; align-items:center; gap:8px; line-height:1.55; padding:15px 0; font-size:12px; color:var(--muted) }
 .hint svg { width:15px }
 #data { padding-bottom:8px }
+#motion,.motionReadout div,.motionActions { display:flex; align-items:center; gap:10px }
+#motion { padding:11px 20px; border-bottom:1px solid var(--line); gap:22px; background:#191f26; flex-wrap:wrap }
+.motionReadout { flex:1 1 185px; min-width:0 }
+.motionReadout div { justify-content:space-between; font-size:13px }
+#motionState { font-weight:550; color:#cbd4e0 }
+#motionTime { font:12px var(--mono); color:#bac6d2; white-space:nowrap }
+#motionProgress { display:block; width:100%; height:4px; margin-top:7px; border:0; border-radius:4px; overflow:hidden; appearance:none; background:#343c46; color:var(--teal) }
+#motionProgress::-webkit-progress-bar { background:#343c46 }
+#motionProgress::-webkit-progress-value { background:currentColor }
+#motionProgress::-moz-progress-bar { background:currentColor }
+.motionActions { flex-wrap:wrap }
+.motionActions button { height:32px; font-size:13px; padding:0 12px; gap:7px }
+#record i { width:9px; height:9px; background:#ff8186; border-radius:50% }
+#replay { color:var(--teal); border-color:#31544e; background:#203935 }
+#replay svg { width:14px; fill:currentColor; stroke:none }
+#motion.recording #motionState,#motion.recording #motionProgress,#record[aria-pressed=true] { color:#ff9094 }
+#record[aria-pressed=true] { border-color:#85484f; background:#40272e }
+#record[aria-pressed=true] i { border-radius:1px }
+#motion.playing #motionState { color:var(--teal) }
+#motion.playing #replay { color:#fff; background:#37414b; border-color:#586470 }
+#replayDialog table { width:100% }
+#replayDialog :is(th,td) { width:auto; padding:0 8px; font-size:12px; height:26px; text-align:right }
+#replayDialog :is(th,td):first-child { text-align:left }
+#replayDialog .aligned { color:var(--teal) }
+#data.offline #motion { opacity:.6 }
 #data .heading { padding:0 21px; height:50px }
 #source { flex:1; color:var(--muted); font-size:12px }
 #jogInfo { margin:0 16px 10px; padding:8px 12px; border-radius:7px; background:#101419; font-size:12px; color:var(--muted); font-variant-numeric:tabular-nums }
@@ -156,6 +181,7 @@ dialog footer { margin-top:24px; justify-content:flex-end }
   #source { font-size:11px }
 }
 @media(min-width:801px) and (max-width:950px) {
+  #motion { padding:9px 12px; gap:10px }
   main { grid-template-columns:minmax(0,1fr) 286px }
   header { padding:0 14px; gap:10px }
   #controls { padding:0 14px }
@@ -181,6 +207,9 @@ dialog footer { margin-top:24px; justify-content:flex-end }
   #position { right:10px; bottom:10px }
 }
 @media(max-width:640px) {
+  #motion { padding:12px; gap:10px }
+  .motionReadout,.motionActions { flex-basis:100% }
+  .motionActions button { flex:1 }
   header { padding:0 10px; gap:8px }
   .brand { font-size:0; gap:0 }
   .brand svg { width:32px }

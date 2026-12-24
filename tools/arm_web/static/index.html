@@ -42,6 +42,7 @@
         <h2><svg data-icon="sliders"></svg>关节控制</h2>
         <button class="subtle" id="reset"><svg data-icon="reset"></svg>重置姿态</button>
         <button class="primary" id="enable" hidden><svg data-icon="power"></svg>使能</button>
+        <button class="primary" id="recheck" hidden><svg data-icon="reset"></svg>复查反馈</button>
       </div>
       <div id="speed"><span>点动速度</span><div role="group" aria-label="点动速度"></div></div>
       <div id="pad" hidden>
@@ -54,6 +55,17 @@
     </section>
 
     <section id="data" class="panel">
+      <div id="motion" hidden>
+        <div class="motionReadout">
+          <div><strong id="motionState">动作录像</strong><span id="motionTime"></span></div>
+          <progress id="motionProgress" aria-label="动作进度" value="0" max="1"></progress>
+        </div>
+        <div class="motionActions">
+          <button id="resume" class="primary" hidden>继续</button>
+          <button id="record" disabled><i></i><span>开始录制</span></button>
+          <button id="replay" disabled><svg data-icon="play"></svg><span>重放</span></button>
+        </div>
+      </div>
       <div class="heading">
         <h2><svg data-icon="activity"></svg>实时反馈</h2>
         <span id="source"></span>
@@ -110,6 +122,23 @@
       <p class="warn">松开点动键会保持目标。按停止、切换窗口或心跳超时会尝试失能，机械臂可能下坠。网页停止不能替代硬件急停。</p>
       <label class="check"><input id="verified" type="checkbox" required>已核对本机标定、方向和驱动器超时保护，已支撑机械臂、清空工作区并备好硬件急停。</label>
       <footer><button class="close" type="button">取消</button><button class="primary" type="submit">使能并保持</button></footer>
+    </form>
+  </dialog>
+  <dialog id="replayDialog">
+    <form>
+      <div class="heading">
+        <h2><svg data-icon="play"></svg><span id="replayTitle">实机动作重放</span></h2>
+        <button type="button" id="replayStop" class="danger"><svg data-icon="stop"></svg>停止<kbd>Esc</kbd></button>
+      </div>
+      <p id="replayPlan"></p>
+      <table>
+        <thead><tr><th>关节</th><th>当前 °</th><th id="refAngle">起点 °</th><th id="endAngle">终点 °</th></tr></thead>
+        <tbody id="replayAngles"></tbody>
+      </table>
+      <p class="info" id="replayLimit"></p>
+      <p class="warn" id="replayWarn"></p>
+      <label class="check"><input id="replayVerified" type="checkbox" required>已核对运动路径，清空工作区并备好防坠支撑和硬件急停。</label>
+      <footer><button type="button" class="close" autofocus>取消</button><button class="primary" id="replayStart" disabled>确认重放</button></footer>
     </form>
   </dialog>
 </body>

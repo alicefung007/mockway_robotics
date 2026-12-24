@@ -37,7 +37,9 @@ CAN设备使用[维特USB-CAN模块](https://detail.tmall.com/item.htm?id=598670
 
 macOS 双击 [机械臂控制台.command](tools/机械臂控制台.command)，或在已安装依赖的环境中运行 `python tools/arm_web/server.py --open`。默认进入仿真，可拖动六轴滑杆查看三维姿态和末端位置。
 
-选择 CANable SLCAN 串口后先读取六轴状态。确认使能后可低速点动 J1–J5，J6 保持只读。macOS 也支持用左 Joy-Con 选轴和点动。实机操作前请阅读[手柄、标定与停机说明](tools/arm_web/README.md)。
+选择 CANable SLCAN 串口后先读取六轴状态。确认使能后可点动 J1–J5，J6 保持只读。实机网页按钮和 macOS 左 Joy-Con 共用 5、10、20°/s 三档，默认 5°/s。实机操作前请阅读[手柄、标定与停机说明](tools/arm_web/README.md)。
+
+在“实时反馈”上方点击“开始录制”，完成动作后点“结束录制”即可[重放关节轨迹](tools/arm_web/README.md#录制和重放动作)。实机重放需要单独确认，靠近终点时会先沿原轨迹以每轴最高 10°/s 倒回起点。遇到软件超限保护，可保留连接和录像，[复查反馈后重新使能并继续](tools/arm_web/README.md#超限停机后继续)。
 
 ### 🎮 电机调试
 
