@@ -29,8 +29,8 @@ motors:
     type: "DM4340"
     master_id: 0
     direction: -1                           # 旋转方向: 1=正向(与关节同向), -1=反向(与关节反向)
-    # 2026-12-22 22:29:33 卡位完全对齐时实测，旧基准下为 +359.634°。
-    slcan_zero_correction: {reference_u16: 38001, aligned_u16: 21547}
+    # 2026-12-24 卡位对齐，按旧零点 21547 下的 −359.896355° 反推。保留多圈读数。
+    slcan_zero_correction: {reference_u16: 38001, aligned_u16: 38013}
     description: "Joint 3 - Forearm"
 
   - id: 4

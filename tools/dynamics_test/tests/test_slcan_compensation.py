@@ -25,7 +25,8 @@ from slcan_adapter import SlcanAdapter, decode_frame
 
 ZERO_FILE = HERE.parents[1] / 'doc' / '竖直卡位读数-20261222-211027.csv'
 J2_GRAVITY_SCALE = 1.08
-J3_ALIGNED = 21547  # Raw feedback with the J3 alignment marks matched.
+J3_ALIGNED = 38013  # Inferred from the aligned console reading on 2026-12-24.
+J3_PREVIOUS_ZERO = 21547  # 2026-12-22, one turn away from the current alignment.
 J5_ALIGNED = 33049  # +359.569 degrees measured against the original 16598 reference
 J5_NEGATIVE_STOP = 25296  # Cable or housing restriction, 2026-12-22 22:34:42.
 
@@ -105,7 +106,7 @@ class SlcanCompensationTest(unittest.TestCase):
         states = [m.get_state() for m in ctrl.motors]
         with patch.object(ctrl._slcan, 'states', return_value=states):
             original_q, _ = ctrl.get_current_state()
-            self.assertAlmostEqual(np.rad2deg(original_q[2]), -359.634, places=3)
+            self.assertAlmostEqual(np.rad2deg(original_q[2]), 0.262, places=3)
             self.assertAlmostEqual(np.rad2deg(original_q[4]), -359.569, places=3)
             states[2].position = J3_ALIGNED / 65535 * 25 - 12.5
             states[4].position = J5_ALIGNED / 65535 * 25 - 12.5
@@ -123,14 +124,14 @@ class SlcanCompensationTest(unittest.TestCase):
 
     def test_j3_alignment_and_turn_mismatch_before_enable(self):
         bus, ctrl = self.controller(1, 2, 3, 4, 5)
-        # Replay the raw positions from the J3 alignment sample.
-        bus.positions.update(enumerate([32789, 30457, J3_ALIGNED, 27548, 32893, 48829], 1))
+        # Replay the six positions inferred from the 2026-12-24 monitor snapshot.
+        bus.positions.update(enumerate([33613, 34369, J3_ALIGNED, 31100, 33030, 59494], 1))
         q, _ = ctrl.get_current_state()
-        np.testing.assert_allclose(np.rad2deg(q), [-17.376, -84.936, 0, -76.696, -3.410, -227.006],
+        np.testing.assert_allclose(np.rad2deg(q), [0.634, 0.568, 0, 0.940, -0.415, 6.098],
                                    atol=0.0005)
         self.assertAlmostEqual(q[2], 0)
-        bus.positions[3] = int(reference_rows()[2]['position_u16'])
-        with self.assertRaisesRegex(RuntimeError, r'URDF 限位.*J3 -359\.63'):
+        bus.positions[3] = J3_PREVIOUS_ZERO
+        with self.assertRaisesRegex(RuntimeError, r'URDF 限位.*J3 359\.90'):
             ctrl.start_control('gravity')
         self.assertFalse(bus.enabled)
         self.assertEqual({mid for mid, _ in frames(bus)}, {0x7ff})

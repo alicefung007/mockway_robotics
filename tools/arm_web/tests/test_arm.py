@@ -18,6 +18,9 @@ from slcan_adapter import decode_frame
 from test_slcan import FakeCanable
 
 
+J3_ALIGNED = 38013
+
+
 class ArmTests(unittest.TestCase):
     def setUp(self):
         self.arm = Arm()
@@ -37,7 +40,7 @@ class ArmTests(unittest.TestCase):
 
     def connect(self, enabled=()):
         self.bus = self.stack.enter_context(FakeCanable())
-        self.bus.positions.update(enumerate([33584, 34343, 21547, 31057, 33049, 59215], 1))
+        self.bus.positions.update(enumerate([33584, 34343, J3_ALIGNED, 31057, 33049, 59215], 1))
         self.bus.enabled.update(enabled)
         with patch("controller.ports", return_value=[{"port": self.bus.port}]):
             state = self.call("connect", port=self.bus.port, bitrate=1000000)
@@ -226,8 +229,8 @@ class ArmTests(unittest.TestCase):
         self.call("jog", seq=self.seq - 1, axis=2, value=5)
         self.assertIsNone(self.arm.jog)
         last = [frame for mid, frame in self.frames() if mid == 3][-1]
-        self.assertLess(int.from_bytes(last[:2], "big"), 21547)
-        self.assertGreater(int.from_bytes(last[:2], "big"), 21530)
+        self.assertLess(int.from_bytes(last[:2], "big"), J3_ALIGNED)
+        self.assertGreater(int.from_bytes(last[:2], "big"), J3_ALIGNED - 17)
         epoch = self.state["epoch"]
         self.assertEqual(self.call("stop", client="other")["mode"], "monitor")
         with self.assertRaises(Rejected):
@@ -235,6 +238,15 @@ class ArmTests(unittest.TestCase):
         self.assertFalse(self.bus.enabled)
         self.assertNotIn(6, {mid for mid, _ in self.frames()})
         self.assertEqual(len([f for _, f in self.frames() if f == DMMotor.CMD_DISABLE]), 5)
+
+    def test_j3_previous_turn_blocks_enable(self):
+        self.connect()
+        self.bus.positions[3] = 21547
+        state = self.call("enable", confirmed=True)
+        self.assertAlmostEqual(state["angle"][2], 359.896, places=3)
+        self.assertIn("J3 超出 URDF 限位", state["fault"])
+        self.assertFalse(self.bus.enabled)
+        self.assertEqual({mid for mid, _ in self.frames()}, {0x7ff})
 
     def test_multiturn_j5_limits_block_enable(self):
         self.connect()
