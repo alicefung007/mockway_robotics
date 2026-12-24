@@ -102,6 +102,19 @@ h2 svg { color:var(--teal); width:20px; height:20px }
 #data { padding-bottom:8px }
 #data .heading { padding:0 21px; height:50px }
 #source { flex:1; color:var(--muted); font-size:12px }
+#jogInfo { margin:0 16px 10px; padding:8px 12px; border-radius:7px; background:#101419; font-size:12px; color:var(--muted); font-variant-numeric:tabular-nums }
+#data.offline #jogInfo { display:none }
+.jogSummary,#jogValues { display:flex; flex-wrap:wrap; align-items:baseline; gap:4px 12px; justify-content:space-between }
+#jogState { font-weight:500; color:#c8d2dd }
+#jogInfo.running #jogState { color:var(--teal) }
+#jogValues { margin-top:5px }
+#jogValues span { white-space:nowrap }
+#jogValues b { font:500 13px var(--mono); color:var(--text) }
+#jogValues b.bad { color:#ff8186 }
+#jogValues small { font:12px var(--mono) }
+#trackingFault { margin:0 16px 8px; font-size:12px; font-variant-numeric:tabular-nums; color:#cbd3dd; line-height:1.7 }
+#trackingFault summary { cursor:pointer; color:#ffc471; padding:3px 0 }
+#trackingFault div { padding-left:14px }
 .scroll { overflow-x:auto }
 table { width:100%; border-collapse:collapse; font-size:13px; white-space:nowrap; font-variant-numeric:tabular-nums }
 th,td { padding:0 12px; height:clamp(26px,3.25vh,40px); text-align:right; color:#dde4ec }

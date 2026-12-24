@@ -141,6 +141,58 @@ function number(value, digits = 2) {
   return Math.abs(value) < .5 * 10 ** -digits ? (0).toFixed(digits) : value.toFixed(digits)
 }
 
+function renderJog({mode, jog, tracking_limit_deg}) {
+  const info = $('jogInfo')
+  info.hidden = mode === 'sim' || (!jog && mode !== 'active')
+  if (info.hidden) return
+  const running = jog?.status === 'running'
+  info.classList.toggle('running', running)
+  $('jogValues').hidden = !jog
+  if (!jog) {
+    $('jogState').textContent = jog === undefined ? '当前服务未提供点动诊断' : '后端尚未收到点动指令'
+    $('jogInput').textContent = ''
+    return
+  }
+  const reason = {hold:'收到保持指令', timeout:'点动超时', heartbeat:'心跳超时',
+    pad_off:'退出手柄', fault:'故障中止', stop:'停止请求'}
+  const label = running ? '点动中' : '上次点动快照 · ' + reason[jog.status]
+  $('jogState').textContent = `J${jog.axis + 1}  ${label}`
+  const source = jog.source === 'pad' ? '手柄' : '网页'
+  const speed = (jog.speed > 0 ? '+' : '') + number(jog.speed, 0)
+  $('jogInput').textContent = `#${jog.id} · ${source} · ${speed}°/s · ${jog.cycles} 个控制周期`
+  function delta(value) {
+    return '(' + (value >= .005 ? '+' : '') + number(value) + '°)'
+  }
+  $('jogTarget').textContent = number(jog.target) + '°'
+  $('jogTargetDelta').textContent = delta(jog.target - jog.start_target)
+  $('jogAngle').textContent = number(jog.angle) + '°'
+  $('jogAngleDelta').textContent = delta(jog.angle - jog.start_angle)
+  $('jogError').textContent = number(jog.error) + '°'
+  $('jogError').classList.toggle('bad', jog.tracking_exceeded ?? (Math.abs(jog.error) > tracking_limit_deg))
+}
+
+function renderTrackingFault({mode, last_tracking_fault: fault}) {
+  const panel = $('trackingFault')
+  panel.hidden = !fault || mode === 'active'
+  if (panel.hidden) return
+  const {axis, timestamp, target, angle, error, velocity, torque, feedforward, jog} = fault
+  const time = new Date(timestamp * 1000).toLocaleString('zh-CN', {hour12:false})
+  const torqueTrip = fault.kind === 'torque'
+  $('trackingTitle').textContent = torqueTrip ?
+    `上次力矩保护 · J${axis+1} · 估算 ${number(fault.estimate, 3)} N·m · 限值 ±${fault.limit} N·m · ${time}` :
+    `上次实机超差 · J${axis+1} · ${number(error)}° · ${time}`
+  const same = jog?.axis === axis
+  $('trackingMotion').textContent = same ?
+    `点动 J${axis+1} · ${number(jog.speed, 0)}°/s · ${jog.cycles} 个周期 · 目标变化 ${number(target - jog.start_target)}° · 实测变化 ${number(angle - jog.start_angle)}°` :
+    `J${axis+1} 保持位置 · ${jog ? '当时点动 J' + (jog.axis + 1) : '当时无点动'}`
+  const goal = fault.pending ? '拟定目标（未发送）' : '目标'
+  $('trackingAngles').textContent = `${goal} ${number(target)}° · 实测 ${number(angle)}° · 误差 ${number(error)}° · 反馈速度 ${number(velocity)}°/s`
+  const ff = torqueTrip ? '拟定重力前馈 ' + number(fault.proposed_feedforward) + ' N·m' :
+    '上轮重力前馈 ' + (feedforward == null ? '—' : number(feedforward) + ' N·m')
+  const start = same ? number(jog.start_torque) + ' → ' : ''
+  $('trackingTorque').textContent = `${ff} · 反馈力矩 ${start}${number(torque)} N·m`
+}
+
 function paintAngle(i, value) {
   const {input, output} = axes[i]
   output.textContent = number(value, 1) + '°'
@@ -164,7 +216,7 @@ function render(s) {
   state = s
   // Always retain the current server timestamp, even when the arm is stationary.
   const key = JSON.stringify([s.epoch, s.fault, s.fresh, s.angle, s.speed, s.torque, s.motors,
-    s.owned, s.pad, busy, dragging, !!draw])
+    s.owned, s.pad, s.jog, s.tracking_limit_deg, s.last_tracking_fault, busy, dragging, !!draw])
   if (key === rendered) return
   rendered = key
   const mode = {sim:'仿真模式', monitor:'实机 · 只读', active:s.owned?'实机 · 已使能':'其他页面控制中', fault:'连接故障'}
@@ -189,6 +241,8 @@ function render(s) {
     !s.fresh ? '反馈已失效，请检查实机后断开连接。' :
     '核对六轴反馈后再使能。所有电机须失能且无故障。'
   renderPad(s.pad, sim || canDrive, s.owned)
+  renderJog(s)
+  renderTrackingFault(s)
   if (lastFault !== s.fault) {
     lastFault = s.fault
     notice(s.fault, true)
@@ -362,6 +416,9 @@ $('connection').onsubmit = e => {
 $('enable').onclick = () => {
   $('verified').checked = false
   $('device').textContent = state.port + ' · ' + state.writable.map((ok,i) => ok ? 'J'+(i+1) : '').filter(Boolean).join('、')
+  if (state.tracking_limit_deg != null) {
+    $('device').textContent += ` · 跟随误差上限 ${state.tracking_limit_deg}°，估算总力矩超限也会停机。`
+  }
   $('confirm').showModal()
 }
 $('confirm').onsubmit = e => {

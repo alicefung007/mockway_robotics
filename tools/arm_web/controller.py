@@ -23,6 +23,7 @@ SIM_POSE = np.deg2rad([0, 25, -105, -45, 45, 0])
 PERIOD = 0.04
 LEASE = 0.35
 JOG_TIMEOUT = 0.18
+TRACKING_LIMIT_DEG = 10
 # Position gains for small incremental MIT setpoints, in motor coordinates.
 KP = (40, 40, 40, 20, 20)
 KD = (1, 1, 1, 0.6, 0.6)
@@ -32,8 +33,32 @@ def ports():
     return [{"port": p.device, "name": p.description or ""} for p in usb_ports()]
 
 
+def tracking_exceeded(error_rad):
+    # Summed jog steps can put exactly 10° a few floating-point ulps over.
+    return round(abs(math.degrees(error_rad)), 10) > TRACKING_LIMIT_DEG
+
+
 class Rejected(ValueError):
     """An invalid or stale UI request. No new command should be executed."""
+
+
+class TrackingError(RuntimeError):
+    def __init__(self, axis, *, pending=False):
+        self.axis = int(axis)
+        self.pending = pending
+        super().__init__(f"J{axis+1} 跟随误差超过 {TRACKING_LIMIT_DEG}°")
+
+
+class TorqueLimitError(RuntimeError):
+    pending = True
+
+    def __init__(self, axis, target, feedforward, estimate, limit):
+        self.axis = int(axis)
+        self.target = float(target)
+        self.feedforward = float(feedforward)
+        self.estimate = float(estimate)
+        self.limit = float(limit)
+        super().__init__(f"J{axis+1} 估算总力矩 {estimate:+.3f} N·m 超出 ±{limit:g} N·m 限值，本轮控制指令未发送")
 
 
 class Arm:
@@ -55,24 +80,53 @@ class Arm:
         self.tau = self.gravity()
         self.states = []
         self.updated = 0
+        self.jog = self.jog_report = None
+        self.jog_count = 0
+        self.last_tracking_fault = self.last_feedforward = None
         self.transition()
 
     def gravity(self):
         return pin.computeGeneralizedGravity(self.model, self.data, self.q).copy()
 
-    def transition(self, owner=None):
+    def transition(self, owner=None, *, reason="stop"):
         self.pad.end()
+        self.change_input(owner, reason)
         self.target = self.q.copy()
-        self.change_input(owner)
 
-    def change_input(self, owner):
+    def change_input(self, owner, reason="pad_off"):
         # Invalidates requests still in flight from any earlier operating mode.
         # Changing between mouse and pad must preserve the current MIT target.
         self.epoch = secrets.token_hex(16)
         self.owner = owner
         self.seq = -1
-        self.jog = None
+        self.set_jog(None, reason)
         self.last_input = self.last_tick = time.monotonic()
+
+    def set_jog(self, jog, reason="hold"):
+        # Record accepted real inputs only. Repeated pulses continue one jog.
+        if self.mode == "active" and jog != self.jog:
+            if jog is not None:
+                i, speed = jog
+                self.jog_count += 1
+                self.jog_report = dict(
+                    id=self.jog_count, axis=i, speed=math.degrees(speed),
+                    source="pad" if self.pad.axes else "web", status="running", cycles=0,
+                    start_torque=float(self.tau[i]),
+                    start_target=math.degrees(self.target[i]), start_angle=math.degrees(self.q[i]))
+            else:
+                # Freeze before transition resets the target or reads disabled motors.
+                self.jog_report = self.jog_snapshot()
+                self.jog_report["status"] = reason
+        self.jog = jog
+
+    def jog_snapshot(self):
+        report = self.jog_report
+        if report is None or report["status"] != "running":
+            return report
+        i = report["axis"]
+        target, angle = math.degrees(self.target[i]), math.degrees(self.q[i])
+        return dict(report, target=target, angle=angle, error=target - angle,
+                    tracking_exceeded=tracking_exceeded(self.target[i] - self.q[i]))
 
     def connect(self, port, bitrate):
         if self.mode != "sim":
@@ -123,8 +177,8 @@ class Arm:
                 raise RuntimeError(f"J{i+1} 超出 URDF 限位，请检查多圈角度和标定")
             if abs(self.v[i]) > math.radians(5 if starting else 35):
                 raise RuntimeError(f"J{i+1} 反馈速度过高")
-            if not starting and abs(self.q[i] - self.target[i]) > math.radians(4):
-                raise RuntimeError(f"J{i+1} 跟随误差超过 4°")
+            if not starting and tracking_exceeded(self.q[i] - self.target[i]):
+                raise TrackingError(i)
 
     def enable(self, client):
         if self.mode != "monitor" or not self.group.output_ids:
@@ -137,6 +191,7 @@ class Arm:
 
         # SlcanMotorGroup requires fresh, disabled, fault-free feedback from all six.
         self.group.enable(validate)
+        self.last_feedforward = None
         self.mode = "active"
         self.transition(client)
         self.drive(0)
@@ -145,18 +200,30 @@ class Arm:
         if self.jog:
             i, speed = self.jog
             self.target[i] = np.clip(self.target[i] + speed * dt, self.lower[i], self.upper[i])
+            if self.mode == "active":
+                self.jog_report["cycles"] += 1
 
     def setpoints(self, target):
         # The recorded zeros are signed joint coordinates. Invert that mapping
         # only here, when sending a real per-motor MIT position.
         position = self.direction * (target + self.zeros)
-        torque = self.direction * self.gravity() * self.trim
+        feedforward = self.gravity() * self.trim
         for i in np.flatnonzero(self.outputs):
+            # The jog may have crossed the threshold since the feedback check.
+            error = target[i] - self.q[i]
+            if tracking_exceeded(error):
+                raise TrackingError(i, pending=True)
             if not abs(position[i]) <= self.motors[i].P_MAX:
                 raise RuntimeError(f"J{i+1} 电机目标超出量程")
-            if not abs(torque[i]) <= self.model.effortLimit[i]:
+            limit = self.model.effortLimit[i]
+            if not abs(feedforward[i]) <= limit:
                 raise RuntimeError(f"J{i+1} 重力补偿超出力矩限位")
-        return position, torque
+            # Check every output in joint coordinates before sending any frame.
+            # MIT adds PD internally with v_des=0, so transmit only feedforward.
+            estimate = feedforward[i] + KP[i] * error - KD[i] * self.v[i]
+            if not abs(estimate) <= limit:
+                raise TorqueLimitError(i, target[i], feedforward[i], estimate, limit)
+        return position, self.direction * feedforward
 
     def drive(self, dt):
         self.feedback(self.group.states())
@@ -169,11 +236,12 @@ class Arm:
             return motor.control_mit(position[i], 0, KP[i], KD[i], torque[i])
 
         self.group.command(send)
+        self.last_feedforward = torque
         self.feedback(self.group.states())
         self.check()
 
-    def stop(self):
-        self.transition()
+    def stop(self, reason="stop"):
+        self.transition(reason=reason)
         if self.mode == "sim":
             self.v.fill(0)
         elif self.mode == "active":
@@ -182,7 +250,8 @@ class Arm:
             self.observe()
 
     def failure(self, exc):
-        self.transition()
+        target, jog = self.target, self.jog
+        self.transition(reason="fault")
         self.fault = str(exc) or type(exc).__name__
         if self.adapter:
             self.mode = "fault"
@@ -191,12 +260,31 @@ class Arm:
                     self.group.disable()
             except Exception as stop_error:
                 self.fault += f"。失能未确认，请检查实机！{stop_error}"
+        # Keep the triggering feedback separate from any later monitor/sim data.
+        # Build the diagnostic only after the disable attempt.
+        if isinstance(exc, (TrackingError, TorqueLimitError)):
+            i = exc.axis
+            torque_trip = isinstance(exc, TorqueLimitError)
+            goal = exc.target if torque_trip else target[i]
+            self.last_tracking_fault = dict(
+                timestamp=self.states[i].timestamp, axis=i,
+                kind="torque" if torque_trip else "tracking",
+                pending=exc.pending,
+                target=math.degrees(goal), angle=math.degrees(self.q[i]),
+                error=math.degrees(goal - self.q[i]), velocity=math.degrees(self.v[i]),
+                torque=float(self.tau[i]), feedforward=None if self.last_feedforward is None
+                else float(self.direction[i] * self.last_feedforward[i]),
+                jog=self.jog_report if jog is not None else None)
+            if torque_trip:
+                self.last_tracking_fault.update(estimate=exc.estimate, limit=exc.limit,
+                                                proposed_feedforward=exc.feedforward)
 
     def disconnect(self):
         self.stop()
         if self.adapter:
             self.adapter.close()
         self.group = self.adapter = None
+        self.jog_report = None
         self.mode = "sim"
         self.fault = ""
         self.states = []
@@ -207,18 +295,19 @@ class Arm:
 
     def expire(self, now):
         if (self.mode == "active" or self.pad.axes) and now - self.last_input >= LEASE:
-            self.stop()
+            self.stop("heartbeat")
             self.fault = "网页心跳超时，已停止控制"
         elif self.pad.axes:
             pad = self.pad.state(now)
-            self.jog = None
             if pad["abort"]:
                 self.stop()
                 self.fault = pad["abort"] + "，已停止控制"
             elif pad["direction"] and now - self.last_input < JOG_TIMEOUT:
-                self.jog = (pad["axis"], math.radians(pad["speed"] * pad["direction"]))
+                self.set_jog((pad["axis"], math.radians(pad["speed"] * pad["direction"])))
+            else:
+                self.set_jog(None, "timeout" if pad["direction"] else "hold")
         elif self.jog and now - self.last_input >= JOG_TIMEOUT:
-            self.jog = None
+            self.set_jog(None, "timeout")
 
     def tick(self):
         now = time.monotonic()
@@ -321,7 +410,7 @@ class Arm:
             if type(seq) is not int or (seq <= self.seq and client == self.owner):
                 return
             if op == "hold":
-                self.jog = None
+                self.set_jog(None)
             else:
                 i = msg.get("axis")
                 if type(i) is not int or not 0 <= i < 6:
@@ -343,7 +432,7 @@ class Arm:
                         raise Rejected("点动速度过高")
                     if now - stamp >= JOG_TIMEOUT:
                         raise Rejected("点动请求已过期")
-                    self.jog = (i, math.radians(value))
+                    self.set_jog((i, math.radians(value)))
             self.last_input, self.seq, self.owner = now, seq, client
         else:
             raise Rejected("当前模式不允许该操作")
@@ -354,7 +443,9 @@ class Arm:
         pin.forwardKinematics(self.model, self.data, self.q)
         now = time.monotonic()
         return dict(mode=self.mode, fault=self.fault, epoch=self.epoch, at=now, pad=self.pad.state(now),
-                    owned=self.owner == client, fresh=fresh,
+                    owned=self.owner == client, fresh=fresh, jog=self.jog_snapshot(),
+                    tracking_limit_deg=TRACKING_LIMIT_DEG,
+                    last_tracking_fault=self.last_tracking_fault,
                     port=self.adapter.port if self.adapter else "",
                     bitrate=self.adapter.can_baudrate if self.adapter else 0,
                     writable=[True]*6 if sim else self.outputs.tolist(),

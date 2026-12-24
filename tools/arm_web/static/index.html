@@ -59,6 +59,20 @@
         <span id="source"></span>
         <button id="export" class="subtle" title="导出当前六轴 CSV"><svg data-icon="download"></svg>导出数据</button>
       </div>
+      <div id="jogInfo" hidden>
+        <div class="jogSummary"><strong id="jogState"></strong><span id="jogInput"></span></div>
+        <div id="jogValues" hidden>
+          <span>目标 <b id="jogTarget"></b> <small id="jogTargetDelta"></small></span>
+          <span>实测 <b id="jogAngle"></b> <small id="jogAngleDelta"></small></span>
+          <span title="目标角减去实测角">跟随误差 <b id="jogError"></b></span>
+        </div>
+      </div>
+      <details id="trackingFault" hidden>
+        <summary id="trackingTitle"></summary>
+        <div id="trackingMotion"></div>
+        <div id="trackingAngles"></div>
+        <div id="trackingTorque"></div>
+      </details>
       <div class="scroll">
         <table>
           <thead><tr>
